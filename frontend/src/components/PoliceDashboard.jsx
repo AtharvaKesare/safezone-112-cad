@@ -992,7 +992,9 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                 attribution="&copy; OpenStreetMap contributors"
               />
 
-              {alerts.map(a => (
+              {alerts
+                .filter(a => a.status !== 'RESOLVED' && a.status !== 'FALSE_ALARM')
+                .map(a => (
                 <Marker
                   key={a.id}
                   position={[a.latitude, a.longitude]}
@@ -1333,6 +1335,29 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                 {selectedAlert.audit_logs?.length || 0} logged event{(selectedAlert.audit_logs?.length || 0) === 1 ? '' : 's'} • Latest first
               </span>
             </div>
+
+            {selectedAlert.latitude != null && selectedAlert.longitude != null && (
+              <div className="audit-location-strip">
+                <span>
+                  📍 <strong>Incident Location:</strong>{' '}
+                  {Number(selectedAlert.latitude).toFixed(5)}, {Number(selectedAlert.longitude).toFixed(5)}
+                  {selectedAlert.district_name || selectedAlert.district_code
+                    ? ` • ${selectedAlert.district_name || selectedAlert.district_code}`
+                    : ''}
+                  {(selectedAlert.status === 'RESOLVED' || selectedAlert.status === 'FALSE_ALARM')
+                    ? ' (Hidden from live map — case closed)'
+                    : ''}
+                </span>
+                <a
+                  href={`https://maps.google.com/?q=${Number(selectedAlert.latitude).toFixed(5)},${Number(selectedAlert.longitude).toFixed(5)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="audit-maps-link"
+                >
+                  Open in Maps ↗
+                </a>
+              </div>
+            )}
 
             <div className="audit-modal-list">
               {selectedAlert.audit_logs && selectedAlert.audit_logs.length > 0 ? (

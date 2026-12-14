@@ -756,6 +756,39 @@
   font-weight: 700;
 }
 
+.audit-location-strip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+  background: #071322;
+  border-bottom: 1px solid #1b314d;
+  font-size: 0.73rem;
+  color: #cbd5e1;
+}
+
+.audit-location-strip strong {
+  color: #38bdf8;
+}
+
+.audit-maps-link {
+  color: #38bdf8;
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-decoration: none;
+  padding: 3px 9px;
+  border-radius: 5px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.audit-maps-link:hover {
+  background: rgba(56, 189, 248, 0.24);
+  color: #ffffff;
+}
+
 .audit-modal-list {
   flex: 1;
   overflow-y: auto;
