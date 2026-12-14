@@ -18,6 +18,8 @@ import {
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
 import { Accelerometer } from 'expo-sensors';
+import { CameraView, useCameraPermissions } from 'expo-camera';
+import { useAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const { width } = Dimensions.get('window');
@@ -119,12 +121,17 @@ function SurakshaApp() {
   const [firRecords, setFirRecords] = useState([]);
   const [selectedFir, setSelectedFir] = useState(null);
 
-  // Visual Strobe & Haptic Deterrent + Fake Call State
+  // Visual Strobe, Torch, Siren & Fake Call State
   const [isSirenActive, setIsSirenActive] = useState(false);
+  const [serverStrobeLocked, setServerStrobeLocked] = useState(false);
+  const [strobeOwnerLabel, setStrobeOwnerLabel] = useState('');
   const [strobeFlashOn, setStrobeFlashOn] = useState(false);
+  const [dispatchInfo, setDispatchInfo] = useState(null); // { eta, officerName, officerPhone, dispatchedAt }
   const [showFakeCallModal, setShowFakeCallModal] = useState(false);
   const [fakeCallTimer, setFakeCallTimer] = useState(0);
   const [isFakeCallActive, setIsFakeCallActive] = useState(false);
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+  const sirenPlayer = useAudioPlayer(require('./assets/siren.wav'));
 
   // =========================================================================
   // LIVE REFS (SOLVES JAVASCRIPT CLOSURE STALE STATE IN SENSORS)
@@ -191,14 +198,43 @@ function SurakshaApp() {
     };
   }, []);
 
-  // Visual strobe blinker while Deterrent Alert is active
+  const serverStrobeLockedRef = useRef(false);
+  const cameraPermAskedRef = useRef(false);
+  serverStrobeLockedRef.current = serverStrobeLocked;
+
+  // Configure loud siren audio playback + blinking screen/torch + continuous vibration while strobe active
+  useEffect(() => {
+    try {
+      setAudioModeAsync({ playsInSilentMode: true, shouldPlayInBackground: false }).catch(() => {});
+    } catch (e) {}
+  }, []);
+
   useEffect(() => {
     if (!isSirenActive) {
       setStrobeFlashOn(false);
-      return;
+      try {
+        sirenPlayer.pause();
+        sirenPlayer.seekTo(0);
+      } catch (e) {}
+      Vibration.cancel();
+      return undefined;
     }
-    const flashTimer = setInterval(() => setStrobeFlashOn(prev => !prev), 280);
-    return () => clearInterval(flashTimer);
+
+    if (!cameraPermission?.granted && !cameraPermAskedRef.current) {
+      cameraPermAskedRef.current = true;
+      requestCameraPermission().catch(() => {});
+    }
+    try {
+      sirenPlayer.loop = true;
+      sirenPlayer.play();
+    } catch (e) {}
+    Vibration.vibrate([0, 350, 120, 350, 120, 500], true);
+    const flashTimer = setInterval(() => setStrobeFlashOn(prev => !prev), 260);
+    return () => {
+      clearInterval(flashTimer);
+      try { sirenPlayer.pause(); } catch (e) {}
+      Vibration.cancel();
+    };
   }, [isSirenActive]);
 
   // 2. Fetch AI Risk & Safety Zones when entering Radar tab
@@ -291,6 +327,44 @@ function SurakshaApp() {
           setGatewayOnline(true);
           const data = await res.json();
           if (data.created_at) setLastAlertCreatedAt(data.created_at);
+
+          // Sync Ground Officer Dispatch & ETA info
+          if (data.dispatch_eta_minutes || data.ground_officer_name || data.ground_officer_phone) {
+            setDispatchInfo({
+              eta: data.dispatch_eta_minutes || null,
+              officerName: data.ground_officer_name || data.officer_name || 'Response Unit',
+              officerPhone: data.ground_officer_phone || '',
+              dispatchedAt: data.dispatched_at || null,
+            });
+          } else if (data.status === 'RESOLVED' || data.status === 'FALSE_ALARM') {
+            setDispatchInfo(null);
+          }
+
+          // Sync Officer-Controlled Strobe, Siren, Torch & Vibration Alert
+          if (data.strobe_active) {
+            const ownerText = data.officer_name
+              ? `${data.officer_name} (${data.officer_badge || 'CAD'})`
+              : 'Handling Police Officer';
+            setStrobeOwnerLabel(ownerText);
+            if (!serverStrobeLockedRef.current) {
+              setServerStrobeLocked(true);
+              serverStrobeLockedRef.current = true;
+              setIsSirenActive(true);
+              Alert.alert(
+                '🚨 STROBE, SIREN & FLASH ACTIVATED',
+                `Locator beacon is now ACTIVE (triggered by ${data.strobe_triggered_by || ownerText}).\n\nYour screen, flashlight, siren & vibration stay active to help police locate you.\nOnly the handling officer (${ownerText}) can turn it off.`,
+                [{ text: 'Understood' }]
+              );
+            }
+          } else if (serverStrobeLockedRef.current && !data.strobe_active) {
+            setServerStrobeLocked(false);
+            serverStrobeLockedRef.current = false;
+            setStrobeOwnerLabel('');
+            setIsSirenActive(false);
+            Vibration.cancel();
+            Alert.alert('Strobe Alert Stopped', 'The handling officer has turned off the strobe alert.');
+          }
+
           const prevStatus = lastPoliceStatusRef.current;
           const currentStatus = data.status;
 
@@ -300,11 +374,21 @@ function SurakshaApp() {
             // 1. PATROL DISPATCHED TRANSITION
             if (currentStatus === 'CONFIRMED_DISPATCH') {
               Vibration.vibrate([0, 500, 200, 500, 200, 500]);
-              setPoliceStatusBadge(`🚓 PATROL DISPATCHED (${data.officer_name || 'Quick Response Unit'})`);
+              const gName = data.ground_officer_name || data.officer_name || 'Quick Response Unit';
+              const gPhone = data.ground_officer_phone || '';
+              const etaTxt = data.dispatch_eta_minutes ? `${data.dispatch_eta_minutes} min` : 'En route';
+              setPoliceStatusBadge(`🚓 PATROL DISPATCHED • ETA ${etaTxt} (${gName})`);
+              const btns = [{ text: 'OK' }];
+              if (gPhone) {
+                btns.unshift({
+                  text: '📞 Call Officer',
+                  onPress: () => Linking.openURL(`tel:${gPhone.replace(/[^+\d]/g, '')}`).catch(() => {}),
+                });
+              }
               Alert.alert(
                 '🚓 POLICE PATROL DISPATCHED!',
-                `Duty Officer [${data.officer_name || 'Inspector'} - ${data.officer_badge || 'HQ'}] has verified your emergency and dispatched a Quick Response Patrol vehicle to your location (${data.latitude.toFixed(4)}, ${data.longitude.toFixed(4)}).\nReported: ${formatDateTime(data.created_at)}\n\nRemain in a safe location.`,
-                [{ text: 'Acknowledged' }]
+                `Ground Officer: ${gName}\n${gPhone ? `Officer Phone: ${gPhone}\n` : ''}Estimated Arrival (ETA): ${etaTxt}\nHandling Desk: ${data.officer_name || 'Inspector'} (${data.officer_badge || 'HQ'})\nReported: ${formatDateTime(data.created_at)}\n\nRemain in a safe, visible location.`,
+                btns
               );
             }
 
@@ -323,6 +407,7 @@ function SurakshaApp() {
               setSosStatus('IDLE');
               setLastAlertId(null);
               setLastAlertCreatedAt(null);
+              setDispatchInfo(null);
               lastAlertIdRef.current = null;
               setPoliceStatusBadge(null);
               lastPoliceStatusRef.current = 'IDLE';
@@ -338,6 +423,7 @@ function SurakshaApp() {
               setSosStatus('IDLE');
               setLastAlertId(null);
               setLastAlertCreatedAt(null);
+              setDispatchInfo(null);
               lastAlertIdRef.current = null;
               setPoliceStatusBadge(null);
               lastPoliceStatusRef.current = 'IDLE';
@@ -879,20 +965,34 @@ function SurakshaApp() {
   };
 
   const handleCitizenSafeReset = async () => {
+    if (serverStrobeLockedRef.current) {
+      Alert.alert(
+        '🔒 Strobe Alert Locked',
+        `Only the handling officer${strobeOwnerLabel ? ` (${strobeOwnerLabel})` : ''} can turn off the active strobe alert and close this emergency beacon.`
+      );
+      return;
+    }
     const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
     const alertId = lastAlertIdRef.current;
     if (alertId) {
       try {
-        await fetch(`${buildApiBase(activeIp)}/sos/${alertId}/citizen_safe/`, {
+        const res = await fetch(`${buildApiBase(activeIp)}/sos/${alertId}/citizen_safe/`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ phone_number: phoneNumberRef.current }),
         });
+        if (res.status === 403) {
+          const err = await res.json().catch(() => ({}));
+          Alert.alert('🔒 Locked by Officer', err.error || 'Only the handling officer can stop an active strobe alert.');
+          return;
+        }
       } catch (e) {}
     }
     setSosStatus('IDLE');
     sosStatusRef.current = 'IDLE';
     setLastAlertId(null);
+    setLastAlertCreatedAt(null);
+    setDispatchInfo(null);
     lastAlertIdRef.current = null;
     lastPoliceStatusRef.current = 'IDLE';
     setPoliceStatusBadge(null);
@@ -928,15 +1028,44 @@ function SurakshaApp() {
     );
   };
 
-  // --- Screen Strobe & Haptic Deterrent ---
-  const toggleSiren = () => {
+  // --- Screen Strobe, Camera Torch, Siren & Haptic Alert (Officer-Only Turn Off When Synced!) ---
+  const toggleSiren = async () => {
+    if (serverStrobeLockedRef.current) {
+      Alert.alert(
+        '🔒 Officer-Only Turn Off',
+        `This strobe alert is locked to this active SOS case.\n\nOnly the handling officer${strobeOwnerLabel ? ` (${strobeOwnerLabel})` : ''} can turn it off from the Police CAD Portal.`
+      );
+      return;
+    }
+
     if (isSirenActive) {
       Vibration.cancel();
       setIsSirenActive(false);
-    } else {
-      setIsSirenActive(true);
-      Vibration.vibrate([0, 300, 100, 300, 100, 500], true);
+      return;
     }
+
+    // Request camera permission for real blinking flashlight torch
+    if (!cameraPermission?.granted) {
+      try { await requestCameraPermission(); } catch (e) {}
+    }
+
+    // If an SOS alert is active on CAD, sync strobe to backend so officer sees it & takes shutoff control!
+    const alertId = lastAlertIdRef.current;
+    const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
+    if (alertId) {
+      try {
+        const res = await fetch(`${buildApiBase(activeIp)}/sos/${alertId}/activate_strobe/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone_number: phoneNumberRef.current }),
+        });
+        if (res.ok) {
+          setServerStrobeLocked(true);
+          serverStrobeLockedRef.current = true;
+        }
+      } catch (e) {}
+    }
+    setIsSirenActive(true);
   };
 
   // --- Fake Escape Call Generator ---
@@ -963,6 +1092,15 @@ function SurakshaApp() {
     <View style={[styles.container, { paddingTop: Math.max(insets.top, 10) }]}>
       <StatusBar barStyle="light-content" backgroundColor="#070e19" />
 
+      {/* Hidden 1x1 CameraView exclusively for real blinking flashlight LED torch during strobe alert */}
+      {isSirenActive && cameraPermission?.granted && (
+        <CameraView
+          style={{ width: 1, height: 1, position: 'absolute', opacity: 0 }}
+          facing="back"
+          enableTorch={strobeFlashOn}
+        />
+      )}
+
       {/* Top Header */}
       <View style={styles.header}>
         <View>
@@ -983,14 +1121,45 @@ function SurakshaApp() {
         {/* ==================== TAB 1: SOS SHIELD ==================== */}
         {activeTab === 'SOS' && (
           <ScrollView style={styles.scrollArea} contentContainerStyle={styles.tabContent} showsVerticalScrollIndicator={false}>
-            {/* Visual Emergency Strobe Banner when Deterrent Active */}
+            {/* Visual Emergency Strobe, Torch, Siren & Vibration Banner */}
             {isSirenActive && (
               <TouchableOpacity
                 style={[styles.strobeAlertBanner, strobeFlashOn ? styles.strobeBlue : styles.strobeRed]}
                 onPress={toggleSiren}
               >
-                <Text style={styles.strobeAlertText}>🚨 VISUAL STROBE &amp; HAPTIC DETERRENT ACTIVE • TAP TO STOP</Text>
+                <Text style={styles.strobeAlertText}>
+                  {serverStrobeLocked
+                    ? `🚨 STROBE, SIREN & FLASH ACTIVE • 🔒 ONLY HANDLING OFFICER${strobeOwnerLabel ? ` (${strobeOwnerLabel})` : ''} CAN TURN OFF`
+                    : '🚨 VISUAL STROBE, SIREN & FLASH ACTIVE • TAP TO STOP'}
+                </Text>
               </TouchableOpacity>
+            )}
+
+            {/* Dispatched Ground Officer Card (ETA + Direct Call Button!) */}
+            {dispatchInfo && (
+              <View style={styles.dispatchUnitCard}>
+                <View style={styles.cardHeaderRow}>
+                  <Text style={styles.dispatchUnitTitle}>🚓 Ground Officer Dispatched</Text>
+                  {dispatchInfo.eta && (
+                    <Text style={styles.dispatchEtaPill}>ETA: {dispatchInfo.eta} MIN</Text>
+                  )}
+                </View>
+                <Text style={styles.dispatchOfficerName}>Officer: {dispatchInfo.officerName}</Text>
+                {dispatchInfo.officerPhone ? (
+                  <Text style={styles.dispatchOfficerPhone}>📞 {dispatchInfo.officerPhone}</Text>
+                ) : null}
+                {dispatchInfo.dispatchedAt ? (
+                  <Text style={styles.firTimeText}>Dispatched: {formatDateTime(dispatchInfo.dispatchedAt)}</Text>
+                ) : null}
+                {dispatchInfo.officerPhone ? (
+                  <TouchableOpacity
+                    style={styles.btnCallGroundOfficer}
+                    onPress={() => Linking.openURL(`tel:${dispatchInfo.officerPhone.replace(/[^+\d]/g, '')}`).catch(() => {})}
+                  >
+                    <Text style={styles.btnCallGroundOfficerText}>📞 Call Ground Officer Now</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
             )}
 
             {/* Live Police Dispatch Status Banner */}
@@ -1060,8 +1229,10 @@ function SurakshaApp() {
                 style={[styles.toolBtn, isSirenActive && styles.toolBtnActive]}
                 onPress={toggleSiren}
               >
-                <Text style={styles.toolIcon}>🚨</Text>
-                <Text style={styles.toolLabel}>{isSirenActive ? 'Stop Deterrent' : 'Strobe Alert'}</Text>
+                <Text style={styles.toolIcon}>{serverStrobeLocked ? '🔒' : '🚨'}</Text>
+                <Text style={styles.toolLabel}>
+                  {serverStrobeLocked ? 'Officer Lock' : (isSirenActive ? 'Stop Strobe' : 'Strobe Alert')}
+                </Text>
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -2429,5 +2600,50 @@ const styles = StyleSheet.create({
     color: '#64748b',
     fontSize: 11,
     fontWeight: '700',
+  },
+  dispatchUnitCard: {
+    backgroundColor: '#0a1e36',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 14,
+    borderWidth: 1.5,
+    borderColor: '#38bdf8',
+  },
+  dispatchUnitTitle: {
+    color: '#38bdf8',
+    fontSize: 14,
+    fontWeight: '900',
+  },
+  dispatchEtaPill: {
+    backgroundColor: '#0284c7',
+    color: '#ffffff',
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 10,
+    fontSize: 11,
+    fontWeight: '900',
+  },
+  dispatchOfficerName: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '800',
+    marginTop: 4,
+  },
+  dispatchOfficerPhone: {
+    color: '#cbd5e1',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  btnCallGroundOfficer: {
+    marginTop: 10,
+    backgroundColor: '#10b981',
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  btnCallGroundOfficerText: {
+    color: '#052e16',
+    fontSize: 13,
+    fontWeight: '900',
   },
 });

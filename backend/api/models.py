@@ -98,6 +98,17 @@ class SOSAlert(models.Model):
     notes = models.TextField(blank=True, help_text="Notes from police verification call")
     audio_note = models.TextField(blank=True, help_text="Evidence clip tag/URL/DataURI")
 
+    # Dispatch Ground Unit & ETA Fields
+    dispatch_eta_minutes = models.IntegerField(null=True, blank=True, help_text="Estimated arrival time in minutes")
+    ground_officer_name = models.CharField(max_length=100, blank=True, default='', help_text="Ground response officer heading to citizen")
+    ground_officer_phone = models.CharField(max_length=30, blank=True, default='', help_text="Direct contact number of ground response officer")
+    dispatched_at = models.DateTimeField(null=True, blank=True, help_text="Timestamp when ground unit was dispatched")
+
+    # Synchronized Emergency Strobe, Siren & Flashlight Alert Fields (Officer-only turn off)
+    strobe_active = models.BooleanField(default=False, help_text="Active synchronized strobe/siren/torch alert")
+    strobe_triggered_at = models.DateTimeField(null=True, blank=True)
+    strobe_triggered_by = models.CharField(max_length=120, blank=True, default='', help_text="Who triggered strobe (citizen or officer)")
+
     # Official FIR / CAD Incident Report Delivery Fields
     fir_number = models.CharField(max_length=50, blank=True, default='', help_text="Official generated FIR / CAD dossier ID")
     fir_sent_at = models.DateTimeField(null=True, blank=True, help_text="Timestamp when FIR was registered and sent to citizen app")

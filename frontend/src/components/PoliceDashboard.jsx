@@ -13,11 +13,13 @@ import {
   ShieldCheck,
   LogOut,
   Crosshair,
-  Zap,
   FileText,
   Volume2,
   Printer,
   Send,
+  Lock,
+  Radio,
+  Clock,
   X
 } from 'lucide-react';
 import { MapContainer, TileLayer, Marker, Popup, Circle, useMap } from 'react-leaflet';
@@ -133,7 +135,16 @@ export default function PoliceDashboard({ officerData, onLogout }) {
   const [firRemarks, setFirRemarks] = useState('');
   const [sendingFir, setSendingFir] = useState(false);
   const [firFeedback, setFirFeedback] = useState(null);
+  const [showDispatchModal, setShowDispatchModal] = useState(false);
+  const [dispatchEta, setDispatchEta] = useState(10);
+  const [groundOfficerName, setGroundOfficerName] = useState('');
+  const [groundOfficerPhone, setGroundOfficerPhone] = useState('');
+  const [dispatchNotes, setDispatchNotes] = useState('');
+  const [actionError, setActionError] = useState(null);
+  const [claimingCase, setClaimingCase] = useState(false);
+  const [togglingStrobe, setTogglingStrobe] = useState(false);
   const [navEvent, setNavEvent] = useState(null);
+  const strobeAudioCtxRef = useRef(null);
 
   const [selectedDistrict, setSelectedDistrict] = useState(
     isStateAdmin ? 'ALL' : (officer?.district_code || 'PUN')
@@ -171,6 +182,33 @@ export default function PoliceDashboard({ officerData, onLogout }) {
     }
     return () => clearInterval(timer);
   }, [activeCallModal, callStatus]);
+
+  // Subtle repeating CAD siren pulse while selected case has an active strobe alert
+  useEffect(() => {
+    if (!selectedAlert?.strobe_active) return undefined;
+    const playTone = () => {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!strobeAudioCtxRef.current) strobeAudioCtxRef.current = new AudioCtx();
+        const ctx = strobeAudioCtxRef.current;
+        if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(880, ctx.currentTime);
+        osc.frequency.linearRampToValueAtTime(640, ctx.currentTime + 0.25);
+        gain.gain.setValueAtTime(0.06, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.32);
+      } catch (e) {}
+    };
+    const iv = setInterval(playTone, 1400);
+    return () => clearInterval(iv);
+  }, [selectedAlert?.id, selectedAlert?.strobe_active]);
 
   const fetchAlerts = async (isFirstLoad = false, targetDistrict = selectedDistrict, seq = activeDistrictSeqRef.current) => {
     try {
@@ -289,27 +327,142 @@ export default function PoliceDashboard({ officerData, onLogout }) {
     }
   };
 
-  const updateAlertStatus = async (alertId, newStatus, actionType, defaultNotes = '') => {
-    const customNote = officerNotes.trim();
+  const updateAlertStatus = async (alertId, newStatus, actionType, defaultNotes = '', extraPayload = {}) => {
+    const customNote = (extraPayload.customNotes !== undefined ? extraPayload.customNotes : officerNotes).trim();
     const finalNotes = customNote ? `${customNote} (${defaultNotes})` : defaultNotes;
+    setActionError(null);
+    const body = {
+      status: newStatus,
+      notes: finalNotes,
+      action_type: actionType,
+    };
+    if (extraPayload.dispatch_eta_minutes !== undefined) body.dispatch_eta_minutes = extraPayload.dispatch_eta_minutes;
+    if (extraPayload.ground_officer_name !== undefined) body.ground_officer_name = extraPayload.ground_officer_name;
+    if (extraPayload.ground_officer_phone !== undefined) body.ground_officer_phone = extraPayload.ground_officer_phone;
+
     try {
       const res = await fetch(`${API_BASE}/sos/${alertId}/update_status/`, {
         method: 'PATCH',
         headers: authHeaders(token, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          status: newStatus,
-          notes: finalNotes,
-          action_type: actionType,
-        }),
+        body: JSON.stringify(body),
+      });
+      if (res.status === 401) {
+        onLogout();
+        return false;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionError(data.error || 'Action denied by server.');
+        await fetchAlerts(false, selectedDistrict);
+        return false;
+      }
+      if (data.alert) setSelectedAlert(data.alert);
+      setOfficerNotes('');
+      setTimeout(() => fetchAlerts(false, selectedDistrict), 200);
+      return true;
+    } catch (e) {
+      console.error(e);
+      setActionError('Network error while updating case.');
+      return false;
+    }
+  };
+
+  const handleClaimCase = async (alert, forceOverride = false) => {
+    if (!alert || claimingCase) return;
+    setClaimingCase(true);
+    setActionError(null);
+    try {
+      const res = await fetch(`${API_BASE}/sos/${alert.id}/claim_case/`, {
+        method: 'POST',
+        headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ force_override: forceOverride }),
       });
       if (res.status === 401) {
         onLogout();
         return;
       }
-      setOfficerNotes('');
-      setTimeout(() => fetchAlerts(false, selectedDistrict), 200);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionError(data.error || 'Unable to claim case.');
+        await fetchAlerts(false, selectedDistrict);
+        return;
+      }
+      if (data.alert) setSelectedAlert(data.alert);
+      await fetchAlerts(false, selectedDistrict);
     } catch (e) {
-      console.error(e);
+      setActionError('Network error while claiming case.');
+    } finally {
+      setClaimingCase(false);
+    }
+  };
+
+  const handleOpenDispatchModal = () => {
+    if (!selectedAlert) return;
+    setActionError(null);
+    setDispatchEta(selectedAlert.dispatch_eta_minutes || 10);
+    setGroundOfficerName(selectedAlert.ground_officer_name || officer.officer_full_name || officerData.full_name || '');
+    setGroundOfficerPhone(selectedAlert.ground_officer_phone || officer.phone_number || '');
+    setDispatchNotes(officerNotes.trim());
+    setShowDispatchModal(true);
+  };
+
+  const handleConfirmDispatch = async () => {
+    if (!selectedAlert) return;
+    const gName = groundOfficerName.trim();
+    const gPhone = groundOfficerPhone.trim();
+    const etaNum = parseInt(dispatchEta, 10);
+    if (!gName || !gPhone) {
+      setActionError('Please enter both the Ground Officer Name and Contact Number.');
+      return;
+    }
+    if (Number.isNaN(etaNum) || etaNum < 1 || etaNum > 180) {
+      setActionError('Please enter a valid ETA between 1 and 180 minutes.');
+      return;
+    }
+    const ok = await updateAlertStatus(
+      selectedAlert.id,
+      'CONFIRMED_DISPATCH',
+      'PATROL_DISPATCHED',
+      `Distress confirmed by Duty Officer [${officer.badge_id}]. Quick Response Unit dispatched.`,
+      {
+        customNotes: dispatchNotes,
+        dispatch_eta_minutes: etaNum,
+        ground_officer_name: gName,
+        ground_officer_phone: gPhone,
+      }
+    );
+    if (ok) {
+      setShowDispatchModal(false);
+      setDispatchNotes('');
+    }
+  };
+
+  const handleToggleStrobe = async (targetActive) => {
+    if (!selectedAlert || togglingStrobe) return;
+    setTogglingStrobe(true);
+    setActionError(null);
+    try {
+      const res = await fetch(`${API_BASE}/sos/${selectedAlert.id}/toggle_strobe/`, {
+        method: 'POST',
+        headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ active: targetActive }),
+      });
+      if (res.status === 401) {
+        onLogout();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionError(data.error || 'Only the handling officer can control this strobe alert.');
+        await fetchAlerts(false, selectedDistrict);
+        return;
+      }
+      if (data.alert) setSelectedAlert(data.alert);
+      await fetchAlerts(false, selectedDistrict);
+    } catch (e) {
+      setActionError('Network error while toggling strobe alert.');
+    } finally {
+      setTogglingStrobe(false);
     }
   };
 
@@ -317,6 +470,7 @@ export default function PoliceDashboard({ officerData, onLogout }) {
     userInspectedAlertIdRef.current = alert.id;
     setSelectedAlert(alert);
     setOfficerNotes('');
+    setActionError(null);
     setFirFeedback(null);
     setFirRemarks(alert.fir_remarks || '');
     setNavEvent({ lat: alert.latitude, lng: alert.longitude, zoom: 15, id: Date.now() });
@@ -376,54 +530,24 @@ export default function PoliceDashboard({ officerData, onLogout }) {
     setNavEvent({ lat: target.lat, lng: target.lng, zoom: target.zoom || 12, id: Date.now() });
   };
 
-  const handleSimulateSos = async (distCode) => {
-    const code = (distCode === 'ALL' || distCode === 'STATE_HQ') ? 'KOL' : distCode;
-    const target = MAHARASHTRA_COORDS[code] || MAHARASHTRA_COORDS.PUN;
-    const lat = target.lat + (Math.random() - 0.5) * 0.02;
-    const lng = target.lng + (Math.random() - 0.5) * 0.02;
-
-    const sampleCitizens = {
-      KOL: ['Ananya Patil', 'Prerana Jadhav', 'Siddhi Shinde'],
-      MUM: ['Pooja Singhania', 'Neha Sharma', 'Rhea Merchant'],
-      THN: ['Swati Kadam', 'Aditi Ghorpade', 'Tanvi Sawant'],
-      NSK: ['Pooja Sharma', 'Anjali Deshmukh', 'Shraddha More'],
-      PUN: ['Sneha Gavandi', 'Aarohi Kulkarni', 'Tanvi Joshi'],
-      NGP: ['Tanvi Deshmukh', 'Pratiksha Raut', 'Shreya Tiwari'],
-      CSN: ['Meera Jadhav', 'Sayli Chavan', 'Rupali Kale'],
-      SOL: ['Gauri Joshi', 'Vaishnavi Mane', 'Renuka Gaikwad'],
-      AMR: ['Pooja Wankhede', 'Mrunal Deshmukh', 'Pallavi Bhoyar'],
-      NAN: ['Rupali Shinde', 'Ayesha Shaikh', 'Priyanka Ingle'],
-      SAT: ['Pallavi Pawar', 'Archana More', 'Kalyani Bhosale'],
-    };
-
-    const names = sampleCitizens[code] || ['Citizen in Distress'];
-    const chosenName = names[Math.floor(Math.random() * names.length)];
-    const chosenPhone = `+91 98${Math.floor(10000000 + Math.random() * 89999999)}`;
-
-    try {
-      const res = await fetch(`${API_BASE}/sos/`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_name: chosenName,
-          phone_number: chosenPhone,
-          latitude: lat,
-          longitude: lng,
-          trigger_method: 'Emergency Shake Gesture (Simulated CAD Beacon)',
-          notes: `Live emergency beacon simulated for ${code} District CAD verification.`,
-        }),
-      });
-      if (res.ok) {
-        const created = await res.json();
-        userInspectedAlertIdRef.current = created.id;
-        await fetchAlerts(true, selectedDistrict);
-      }
-    } catch (err) {
-      console.error('Failed to simulate SOS:', err);
-    }
-  };
+  const isSelectedClaimed = Boolean(selectedAlert?.assigned_officer || selectedAlert?.officer_badge);
+  const isSelectedOwnedByMe = Boolean(
+    selectedAlert && (
+      (selectedAlert.assigned_officer && selectedAlert.assigned_officer === officer.id) ||
+      (selectedAlert.officer_badge && selectedAlert.officer_badge === officer.badge_id)
+    )
+  );
+  const isLockedByOther = Boolean(isSelectedClaimed && !isSelectedOwnedByMe && !isStateAdmin);
+  const isSeniorOverrideView = Boolean(isSelectedClaimed && !isSelectedOwnedByMe && isStateAdmin);
 
   const startVerificationCall = (alert) => {
+    const claimedByOther = Boolean(
+      alert.officer_badge && alert.officer_badge !== officer.badge_id && !isStateAdmin
+    );
+    if (claimedByOther) {
+      setActionError(`Case Locked: Assigned to ${alert.officer_name} (${alert.officer_badge}). Only the handling officer or a senior State HQ rank can call or act on this case.`);
+      return;
+    }
     setSelectedAlert(alert);
     setCallStatus('DIALING');
     setCallTimer(0);
@@ -485,14 +609,6 @@ export default function PoliceDashboard({ officerData, onLogout }) {
             </div>
           )}
 
-          <button
-            className="btn-trigger-demo"
-            onClick={() => handleSimulateSos(selectedDistrict)}
-            title="Trigger an instant live test SOS call in currently selected district"
-          >
-            <Zap size={14} /> ⚡ Simulate SOS in {selectedDistrict === 'ALL' ? 'KOL' : selectedDistrict}
-          </button>
-
           <button className="btn-recenter" onClick={recenterToDistrict} title="Reset camera to entire city bounds">
             <Crosshair size={14} /> City Overview
           </button>
@@ -519,13 +635,12 @@ export default function PoliceDashboard({ officerData, onLogout }) {
             {alerts.length === 0 ? (
               <div className="empty-queue-box">
                 <ShieldCheck size={28} color="#10b981" />
-                <p>No active distress signals in {selectedDistrict}.</p>
-                <button className="btn-empty-simulate" onClick={() => handleSimulateSos(selectedDistrict)}>
-                  <Zap size={13} /> Trigger Demo Beacon
-                </button>
+                <p>No active distress signals in {selectedDistrict}. Standing by for live citizen beacons.</p>
               </div>
             ) : (
-              alerts.map(alert => (
+              alerts.map(alert => {
+                const ownedByMe = Boolean(alert.officer_badge && alert.officer_badge === officer.badge_id);
+                return (
                 <div
                   key={alert.id}
                   className={`alert-card-item ${alert.status.toLowerCase()} ${selectedAlert?.id === alert.id ? 'selected' : ''}`}
@@ -545,20 +660,31 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                     <span>⚡ {alert.trigger_method}</span>
                     <span>📅 {formatDateTime(alert.created_at)}</span>
                   </div>
+                  {alert.strobe_active && (
+                    <div className="card-strobe-live-badge">
+                      🚨 STROBE, SIREN &amp; FLASH ACTIVE
+                    </div>
+                  )}
+                  {alert.dispatch_eta_minutes && (
+                    <div className="card-eta-badge">
+                      🚓 ETA: {alert.dispatch_eta_minutes} min • {alert.ground_officer_name}
+                    </div>
+                  )}
                   {alert.fir_sent_at && (
                     <div className="card-fir-sent-badge">
                       📄 FIR SENT TO CITIZEN • {alert.fir_number}
                     </div>
                   )}
                   {alert.officer_badge ? (
-                    <div className="card-officer-assigned">
-                      👮 Investigating: <strong>{alert.officer_name}</strong> ({alert.officer_badge})
+                    <div className={`card-officer-assigned ${ownedByMe ? 'owned-by-me' : 'locked-other'}`}>
+                      {ownedByMe ? '🔒 Locked by YOU' : '🔒 Locked'}: <strong>{alert.officer_name}</strong> ({alert.officer_badge})
                     </div>
                   ) : (
-                    <div className="card-officer-unclaimed">⚠️ Case Pending Officer Claim</div>
+                    <div className="card-officer-unclaimed">⚠️ Unclaimed • Open to Claim</div>
                   )}
                 </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -594,10 +720,37 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                   </span>
                 </div>
                 <div className="header-actions-group">
-                  <button className="btn-call-citizen" onClick={() => startVerificationCall(selectedAlert)}>
+                  {!isSelectedClaimed && (
+                    <button
+                      className="btn-claim-case"
+                      disabled={claimingCase}
+                      onClick={() => handleClaimCase(selectedAlert, false)}
+                      title="Claim and lock this case exclusively to your badge"
+                    >
+                      <Lock size={15} /> {claimingCase ? 'CLAIMING...' : 'CLAIM CASE'}
+                    </button>
+                  )}
+                  <button
+                    className={`btn-strobe-control ${selectedAlert.strobe_active ? 'active' : ''}`}
+                    disabled={isLockedByOther || togglingStrobe}
+                    onClick={() => handleToggleStrobe(!selectedAlert.strobe_active)}
+                    title={isLockedByOther ? 'Only handling officer or senior rank can control strobe' : 'Activate or deactivate synchronized siren, flashing light & vibration on citizen phone'}
+                  >
+                    <Radio size={15} /> {selectedAlert.strobe_active ? 'TURN OFF STROBE' : 'STROBE ALERT'}
+                  </button>
+                  <button
+                    className="btn-call-citizen"
+                    disabled={isLockedByOther}
+                    onClick={() => startVerificationCall(selectedAlert)}
+                  >
                     <PhoneCall size={16} /> CALL CITIZEN
                   </button>
-                  <button className="btn-export-dossier" onClick={handleOpenFirModal} title="Register, Send to Citizen App, or Print Official Legal FIR">
+                  <button
+                    className="btn-export-dossier"
+                    disabled={isLockedByOther}
+                    onClick={handleOpenFirModal}
+                    title="Register, Send to Citizen App, or Print Official Legal FIR"
+                  >
                     <FileText size={15} /> {selectedAlert.fir_sent_at ? 'FIR (SENT)' : 'REGISTER / FIR'}
                   </button>
                   <button
@@ -610,6 +763,63 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                   </button>
                 </div>
               </div>
+
+              {selectedAlert.strobe_active && (
+                <div className="strobe-active-officer-bar">
+                  <div className="strobe-bar-text">
+                    <strong>🚨 LIVE STROBE ALERT ACTIVE</strong> — Flashing screen, camera torch, alarm siren &amp; vibration active on citizen phone (triggered by {selectedAlert.strobe_triggered_by || 'Emergency Strobe'}). <strong>Only the handling officer can turn this off.</strong>
+                  </div>
+                  {!isLockedByOther && (
+                    <button
+                      className="btn-strobe-stop-inline"
+                      disabled={togglingStrobe}
+                      onClick={() => handleToggleStrobe(false)}
+                    >
+                      {togglingStrobe ? 'Stopping...' : 'TURN OFF STROBE'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {isLockedByOther && (
+                <div className="case-locked-warning-bar">
+                  <Lock size={15} />
+                  <span>
+                    <strong>READ-ONLY • CASE LOCKED:</strong> Assigned to <strong>{selectedAlert.officer_name}</strong> ({selectedAlert.officer_badge}). Only the handling officer or a senior rank (State HQ / DGP) can modify, dispatch, toggle strobe, send FIR, or resolve this case.
+                  </span>
+                </div>
+              )}
+
+              {isSeniorOverrideView && (
+                <div className="senior-override-bar">
+                  <span>
+                    ⭐ <strong>Senior Rank Oversight:</strong> Case handled by <strong>{selectedAlert.officer_name}</strong> ({selectedAlert.officer_badge}). Any action you take is logged as <code>[SENIOR OVERRIDE]</code>.
+                  </span>
+                  <button
+                    className="btn-takeover-case"
+                    disabled={claimingCase}
+                    onClick={() => handleClaimCase(selectedAlert, true)}
+                  >
+                    Take Over Case
+                  </button>
+                </div>
+              )}
+
+              {actionError && (
+                <div className="fir-feedback-banner error" style={{ marginBottom: '6px' }}>
+                  ⚠️ {actionError}
+                </div>
+              )}
+
+              {selectedAlert.dispatch_eta_minutes && (
+                <div className="dispatch-unit-strip">
+                  <Clock size={15} />
+                  <span>
+                    <strong>GROUND UNIT DISPATCHED:</strong> Officer <strong>{selectedAlert.ground_officer_name}</strong> ({selectedAlert.ground_officer_phone}) • <strong>ETA: {selectedAlert.dispatch_eta_minutes} min</strong>
+                    {selectedAlert.dispatched_at ? ` • Dispatched ${formatDateTime(selectedAlert.dispatched_at)}` : ''}
+                  </span>
+                </div>
+              )}
 
               {!isMapExpanded && (
                 <>
@@ -653,23 +863,21 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                     <input
                       type="text"
                       className="officer-notes-input"
-                      placeholder="Optional call verification remarks / patrol unit note..."
+                      placeholder={isLockedByOther ? 'Case locked by assigned officer' : 'Optional call verification remarks / patrol unit note...'}
+                      disabled={isLockedByOther}
                       value={officerNotes}
                       onChange={(e) => setOfficerNotes(e.target.value)}
                     />
                     <button
                       className="btn-protocol dispatch"
-                      onClick={() => updateAlertStatus(
-                        selectedAlert.id,
-                        'CONFIRMED_DISPATCH',
-                        'PATROL_DISPATCHED',
-                        `Distress confirmed by Duty Officer [${officer.badge_id}]. Quick Response Patrol dispatched.`
-                      )}
+                      disabled={isLockedByOther}
+                      onClick={handleOpenDispatchModal}
                     >
                       <Car size={15} /> DISPATCH PATROL
                     </button>
                     <button
                       className="btn-protocol false-alarm"
+                      disabled={isLockedByOther}
                       onClick={() => updateAlertStatus(
                         selectedAlert.id,
                         'FALSE_ALARM',
@@ -681,6 +889,7 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                     </button>
                     <button
                       className="btn-protocol resolve"
+                      disabled={isLockedByOther}
                       onClick={() => updateAlertStatus(
                         selectedAlert.id,
                         'RESOLVED',
@@ -688,7 +897,7 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                         `Patrol secured scene. Citizen confirmed safe by Officer [${officer.badge_id}]. Case closed.`
                       )}
                     >
-                      <CheckCircle size={15} /> RESOLVE & CLOSE
+                      <CheckCircle size={15} /> RESOLVE &amp; CLOSE
                     </button>
                   </div>
 
@@ -722,10 +931,7 @@ export default function PoliceDashboard({ officerData, onLogout }) {
               <div className="standby-content">
                 <ShieldCheck size={36} color="#10b981" />
                 <h3>{selectedDistrict === 'ALL' ? 'MAHARASHTRA STATE 112 CAD MONITOR' : `${selectedDistrict} DISTRICT DISPATCH DESK ACTIVE`}</h3>
-                <p>All emergency channels and GPS beacons active. Standing by for incoming distress signals.</p>
-                <button type="button" className="btn-simulate-sos" onClick={() => handleSimulateSos(selectedDistrict)}>
-                  <Zap size={15} /> ⚡ Simulate Live Citizen Distress Beacon in {selectedDistrict}
-                </button>
+                <p>All emergency channels and GPS beacons active. Standing by for live citizen distress signals.</p>
               </div>
             </div>
           )}
@@ -833,15 +1039,10 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                 className="btn-call-end confirm"
                 onClick={() => {
                   setActiveCallModal(false);
-                  updateAlertStatus(
-                    selectedAlert.id,
-                    'CONFIRMED_DISPATCH',
-                    'CITIZEN_DISTRESS_CONFIRMED',
-                    `Officer [${officer.badge_id}] verified distress over phone. Patrol team dispatched immediately.`
-                  );
+                  handleOpenDispatchModal();
                 }}
               >
-                Citizen In Danger - Dispatch Patrol
+                Citizen In Danger - Dispatch Patrol &amp; Set ETA
               </button>
               <button
                 className="btn-call-end false"
@@ -890,6 +1091,12 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                 <div><strong>Citizen Mobile:</strong> {selectedAlert.phone_number}</div>
                 <div><strong>GPS Coordinates:</strong> {selectedAlert.latitude.toFixed(5)}, {selectedAlert.longitude.toFixed(5)}</div>
                 <div><strong>Trigger Mechanism:</strong> {selectedAlert.trigger_method}</div>
+                {selectedAlert.dispatch_eta_minutes && (
+                  <>
+                    <div><strong>Ground Response Officer:</strong> {selectedAlert.ground_officer_name} ({selectedAlert.ground_officer_phone})</div>
+                    <div><strong>Estimated Arrival (ETA):</strong> {selectedAlert.dispatch_eta_minutes} minutes</div>
+                  </>
+                )}
               </div>
 
               <div className="fir-section-title">OFFICER FIR SUMMARY / CITIZEN INSTRUCTIONS</div>
@@ -965,6 +1172,88 @@ export default function PoliceDashboard({ officerData, onLogout }) {
               </button>
               <button className="btn-done" onClick={() => setShowFirModal(false)}>
                 Close Dossier
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showDispatchModal && selectedAlert && (
+        <div className="call-modal-overlay">
+          <div className="dispatch-modal-box">
+            <div className="fir-modal-header">
+              <div className="fir-header-left">
+                <Car size={22} color="#38bdf8" />
+                <div>
+                  <h3>DISPATCH GROUND UNIT &amp; SET ETA</h3>
+                  <span>Alert #{selectedAlert.id} • {selectedAlert.user_name} ({selectedAlert.phone_number})</span>
+                </div>
+              </div>
+              <button className="btn-close-modal" onClick={() => setShowDispatchModal(false)}>
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="dispatch-modal-body">
+              <label className="dispatch-label">Ground Officer Name (Heading to Scene)</label>
+              <input
+                type="text"
+                className="officer-notes-input dispatch-input"
+                placeholder="e.g. PSI Vikram Deshmukh"
+                value={groundOfficerName}
+                onChange={(e) => setGroundOfficerName(e.target.value)}
+              />
+
+              <label className="dispatch-label">Ground Officer Direct Phone (Citizen Can Call)</label>
+              <input
+                type="text"
+                className="officer-notes-input dispatch-input"
+                placeholder="e.g. +91 98200 49490"
+                value={groundOfficerPhone}
+                onChange={(e) => setGroundOfficerPhone(e.target.value)}
+              />
+
+              <label className="dispatch-label">Estimated Arrival Time (ETA in Minutes)</label>
+              <div className="eta-chips-row">
+                {[5, 8, 10, 15, 20].map(m => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`eta-chip ${Number(dispatchEta) === m ? 'active' : ''}`}
+                    onClick={() => setDispatchEta(m)}
+                  >
+                    {m} min
+                  </button>
+                ))}
+                <input
+                  type="number"
+                  min={1}
+                  max={180}
+                  className="officer-notes-input eta-custom-input"
+                  value={dispatchEta}
+                  onChange={(e) => setDispatchEta(e.target.value)}
+                />
+              </div>
+
+              <label className="dispatch-label">Dispatch Remarks (Optional)</label>
+              <input
+                type="text"
+                className="officer-notes-input dispatch-input"
+                placeholder="e.g. PCR Van #4 departing from Wakad chowky..."
+                value={dispatchNotes}
+                onChange={(e) => setDispatchNotes(e.target.value)}
+              />
+
+              {actionError && (
+                <div className="fir-feedback-banner error">⚠️ {actionError}</div>
+              )}
+            </div>
+
+            <div className="fir-modal-actions">
+              <button className="btn-send-fir" onClick={handleConfirmDispatch}>
+                <Car size={15} /> Confirm Dispatch &amp; Notify Citizen
+              </button>
+              <button className="btn-done" onClick={() => setShowDispatchModal(false)}>
+                Cancel
               </button>
             </div>
           </div>

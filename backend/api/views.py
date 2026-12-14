@@ -2,6 +2,7 @@ import math
 import datetime
 import re
 import json
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import viewsets, status
@@ -55,6 +56,66 @@ def find_nearest_district(lat, lng):
             min_distance = km
             best_district = d
     return best_district
+
+
+def _can_modify_alert(officer: PoliceOfficer, alert: SOSAlert):
+    """
+    Enforce strict single-officer case ownership within a district.
+    Returns (allowed_bool, error_message_or_none, is_senior_override_bool).
+    - Senior rank / State HQ Super Admin can override any case.
+    - Unclaimed alerts can be claimed/modified by any officer in the district.
+    - Claimed alerts can only be modified by the owning officer (or senior rank).
+    """
+    if not officer.is_state_admin and officer.district_id != alert.district_id:
+        return False, "Jurisdictional Violation: You cannot modify incidents outside your district.", False
+
+    if alert.assigned_officer_id and alert.assigned_officer_id != officer.id:
+        if officer.is_state_admin:
+            return True, None, True
+        owner_label = alert.officer_name or 'Assigned Officer'
+        badge_label = alert.officer_badge or 'LOCKED'
+        return (
+            False,
+            f"Case Locked: Already assigned to {owner_label} ({badge_label}). Only the handling officer or a senior State HQ rank can modify or resolve this case.",
+            False,
+        )
+
+    return True, None, False
+
+
+def _officer_full_name(officer: PoliceOfficer) -> str:
+    return f"{officer.user.first_name} {officer.user.last_name}".strip() or officer.user.username
+
+
+def _serialize_citizen_alert_summary(alert: SOSAlert):
+    return {
+        "id": alert.id,
+        "status": alert.status,
+        "created_at": alert.created_at,
+        "district_code": alert.district.code if alert.district else None,
+        "district_name": alert.district.name if alert.district else None,
+        "officer_name": alert.officer_name,
+        "officer_badge": alert.officer_badge,
+        "officer_station": alert.officer_station,
+        "latitude": alert.latitude,
+        "longitude": alert.longitude,
+        "phone_number": alert.phone_number,
+        "user_name": alert.user_name,
+        "trigger_method": alert.trigger_method,
+        "dispatch_eta_minutes": alert.dispatch_eta_minutes,
+        "ground_officer_name": alert.ground_officer_name,
+        "ground_officer_phone": alert.ground_officer_phone,
+        "dispatched_at": alert.dispatched_at,
+        "strobe_active": alert.strobe_active,
+        "strobe_triggered_at": alert.strobe_triggered_at,
+        "strobe_triggered_by": alert.strobe_triggered_by,
+        "fir_number": alert.fir_number,
+        "fir_sent_at": alert.fir_sent_at,
+        "fir_remarks": alert.fir_remarks,
+        "fir_officer_name": alert.fir_officer_name,
+        "fir_officer_badge": alert.fir_officer_badge,
+        "fir_station": alert.fir_station,
+    }
 
 
 def _digits_tail10(phone_str):
@@ -722,38 +783,26 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response(self.get_serializer(alert).data)
 
         # Unauthenticated mobile client polling its active alert ID returns status summary only
-        return Response({
-            "id": alert.id,
-            "status": alert.status,
-            "created_at": alert.created_at,
-            "district_code": alert.district.code if alert.district else None,
-            "district_name": alert.district.name if alert.district else None,
-            "officer_name": alert.officer_name,
-            "officer_badge": alert.officer_badge,
-            "officer_station": alert.officer_station,
-            "latitude": alert.latitude,
-            "longitude": alert.longitude,
-            "phone_number": alert.phone_number,
-            "user_name": alert.user_name,
-            "trigger_method": alert.trigger_method,
-            "fir_number": alert.fir_number,
-            "fir_sent_at": alert.fir_sent_at,
-            "fir_remarks": alert.fir_remarks,
-            "fir_officer_name": alert.fir_officer_name,
-            "fir_officer_badge": alert.fir_officer_badge,
-            "fir_station": alert.fir_station,
-        })
+        return Response(_serialize_citizen_alert_summary(alert))
 
     def update(self, request, *args, **kwargs):
         officer = resolve_officer_from_request(request)
         if not officer:
             return Response({"error": "Officer authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+        alert = self.get_object()
+        allowed, err_msg, _ = _can_modify_alert(officer, alert)
+        if not allowed:
+            return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
         return super().update(request, *args, **kwargs)
 
     def partial_update(self, request, *args, **kwargs):
         officer = resolve_officer_from_request(request)
         if not officer:
             return Response({"error": "Officer authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+        alert = self.get_object()
+        allowed, err_msg, _ = _can_modify_alert(officer, alert)
+        if not allowed:
+            return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
         return super().partial_update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
@@ -761,6 +810,58 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
         if not officer or not officer.is_state_admin:
             return Response({"error": "State HQ Admin clearance required to delete SOS records."}, status=status.HTTP_403_FORBIDDEN)
         return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=['post'])
+    def claim_case(self, request, pk=None):
+        """Atomically assign and lock an unclaimed SOS case to a single handling officer."""
+        officer = resolve_officer_from_request(request)
+        if not officer:
+            return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        with transaction.atomic():
+            alert = SOSAlert.objects.select_for_update().select_related('district').get(pk=pk)
+            if not officer.is_state_admin and officer.district_id != alert.district_id:
+                return Response(
+                    {"error": "Jurisdictional Violation: You cannot claim incidents outside your district."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            takeover = bool(request.data.get('force_override', False))
+            if alert.assigned_officer_id and alert.assigned_officer_id != officer.id:
+                if not (officer.is_state_admin and takeover):
+                    return Response(
+                        {"error": f"Case Locked: Already claimed by {alert.officer_name} ({alert.officer_badge}). Only the assigned officer or a senior State HQ rank can take over."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+            auth_name = _officer_full_name(officer)
+            was_reassign = bool(alert.assigned_officer_id and alert.assigned_officer_id != officer.id)
+            prev_owner = f"{alert.officer_name} ({alert.officer_badge})" if was_reassign else ''
+            alert.assigned_officer = officer
+            alert.officer_badge = officer.badge_id
+            alert.officer_name = auth_name
+            alert.officer_station = officer.station_name
+            alert.save()
+
+            DispatchAuditLog.objects.create(
+                sos_alert=alert,
+                officer=officer,
+                officer_badge=officer.badge_id,
+                officer_name=auth_name,
+                officer_station=officer.station_name,
+                action_type="CASE_REASSIGNED_SENIOR_OVERRIDE" if was_reassign else "CASE_CLAIMED_AND_LOCKED",
+                remarks=(
+                    f"[SENIOR OVERRIDE] Case reassigned from {prev_owner} to {auth_name} ({officer.badge_id})."
+                    if was_reassign
+                    else f"Case claimed and locked exclusively to Officer {auth_name} ({officer.badge_id})."
+                ),
+            )
+
+        refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
+        return Response({
+            "message": f"Case #{alert.id} locked to {auth_name} ({officer.badge_id}).",
+            "alert": self.get_serializer(refreshed).data,
+        })
 
     @action(detail=False, methods=['get'])
     def active_alerts(self, request):
@@ -785,48 +886,71 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
         if not officer:
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
-        alert = self.get_object()
-        if not officer.is_state_admin and officer.district_id != alert.district_id:
-            return Response(
-                {"error": "Jurisdictional Violation: You cannot modify incidents outside your district."},
-                status=status.HTTP_403_FORBIDDEN,
+        with transaction.atomic():
+            alert = SOSAlert.objects.select_for_update().select_related('district').get(pk=pk)
+            allowed, err_msg, is_override = _can_modify_alert(officer, alert)
+            if not allowed:
+                return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
+
+            new_status = str(request.data.get('status', '')).strip()
+            notes = str(request.data.get('notes', '')).strip()
+            action_type = str(request.data.get('action_type', 'STATUS_CHANGE')).strip()
+
+            if new_status and new_status not in VALID_SOS_STATUSES:
+                return Response({"error": f"Invalid status '{new_status}'."}, status=status.HTTP_400_BAD_REQUEST)
+
+            auth_name = _officer_full_name(officer)
+
+            if new_status:
+                alert.status = new_status
+            if notes:
+                alert.notes = notes
+
+            # Capture ground unit details & ETA on dispatch
+            dispatch_summary = ''
+            if new_status == 'CONFIRMED_DISPATCH':
+                eta_raw = request.data.get('dispatch_eta_minutes')
+                try:
+                    eta_val = int(eta_raw) if eta_raw not in (None, '') else (alert.dispatch_eta_minutes or 10)
+                    eta_val = max(1, min(eta_val, 180))
+                except (TypeError, ValueError):
+                    eta_val = 10
+                ground_name = str(request.data.get('ground_officer_name', '')).strip() or alert.ground_officer_name or auth_name
+                ground_phone = str(request.data.get('ground_officer_phone', '')).strip() or alert.ground_officer_phone or officer.phone_number
+
+                alert.dispatch_eta_minutes = eta_val
+                alert.ground_officer_name = ground_name
+                alert.ground_officer_phone = ground_phone
+                alert.dispatched_at = timezone.now()
+                dispatch_summary = f" Ground Unit: {ground_name} ({ground_phone}) | ETA: {eta_val} min."
+
+            # Only assign ownership if unclaimed (senior override preserves original owner unless explicitly reassigned)
+            if not alert.assigned_officer_id:
+                alert.assigned_officer = officer
+                alert.officer_badge = officer.badge_id
+                alert.officer_name = auth_name
+                alert.officer_station = officer.station_name
+
+            alert.save()
+
+            override_prefix = "[SENIOR OVERRIDE] " if is_override else ""
+            DispatchAuditLog.objects.create(
+                sos_alert=alert,
+                officer=officer,
+                officer_badge=officer.badge_id,
+                officer_name=auth_name,
+                officer_station=officer.station_name,
+                action_type=action_type,
+                remarks=f"{override_prefix}{notes or f'Status transitioned to {alert.status}'}{dispatch_summary}".strip(),
             )
 
-        new_status = str(request.data.get('status', '')).strip()
-        notes = str(request.data.get('notes', '')).strip()
-        action_type = str(request.data.get('action_type', 'STATUS_CHANGE')).strip()
-
-        if new_status and new_status not in VALID_SOS_STATUSES:
-            return Response({"error": f"Invalid status '{new_status}'."}, status=status.HTTP_400_BAD_REQUEST)
-
-        # Derive accountability identity strictly from verified token officer
-        auth_name = f"{officer.user.first_name} {officer.user.last_name}".strip() or officer.user.username
-
-        if new_status:
-            alert.status = new_status
-        if notes:
-            alert.notes = notes
-        alert.assigned_officer = officer
-        alert.officer_badge = officer.badge_id
-        alert.officer_name = auth_name
-        alert.officer_station = officer.station_name
-        alert.save()
-
-        DispatchAuditLog.objects.create(
-            sos_alert=alert,
-            officer=officer,
-            officer_badge=officer.badge_id,
-            officer_name=auth_name,
-            officer_station=officer.station_name,
-            action_type=action_type,
-            remarks=notes or f"Status transitioned to {alert.status}",
-        )
-
+        refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
         return Response({
             "message": f"Alert #{alert.id} status updated to {alert.status}",
             "status": alert.status,
             "officer_badge": alert.officer_badge,
             "officer_name": alert.officer_name,
+            "alert": self.get_serializer(refreshed).data,
         })
 
     @action(detail=True, methods=['post'])
@@ -836,45 +960,45 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
         if not officer:
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
-        alert = self.get_object()
-        if not officer.is_state_admin and officer.district_id != alert.district_id:
-            return Response(
-                {"error": "Jurisdictional Violation: You cannot register an FIR outside your district."},
-                status=status.HTTP_403_FORBIDDEN,
+        with transaction.atomic():
+            alert = SOSAlert.objects.select_for_update().select_related('district').get(pk=pk)
+            allowed, err_msg, is_override = _can_modify_alert(officer, alert)
+            if not allowed:
+                return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
+
+            auth_name = _officer_full_name(officer)
+            remarks = str(request.data.get('remarks', '')).strip()
+            is_resend = bool(alert.fir_sent_at)
+
+            if not alert.fir_number:
+                dist_code = alert.district.code if alert.district else 'MH'
+                year = timezone.localtime(alert.created_at).year if alert.created_at else timezone.now().year
+                alert.fir_number = f"MH-{dist_code}-{year}-{alert.id:04d}"
+
+            alert.fir_sent_at = timezone.now()
+            alert.fir_remarks = remarks or alert.fir_remarks or f"Official FIR / CAD incident report registered by {officer.station_name}."
+            alert.fir_officer_name = auth_name
+            alert.fir_officer_badge = officer.badge_id
+            alert.fir_station = officer.station_name
+
+            if not alert.assigned_officer_id:
+                alert.assigned_officer = officer
+                alert.officer_badge = officer.badge_id
+                alert.officer_name = auth_name
+                alert.officer_station = officer.station_name
+
+            alert.save()
+
+            override_prefix = "[SENIOR OVERRIDE] " if is_override else ""
+            DispatchAuditLog.objects.create(
+                sos_alert=alert,
+                officer=officer,
+                officer_badge=officer.badge_id,
+                officer_name=auth_name,
+                officer_station=officer.station_name,
+                action_type="FIR_RESENT_TO_CITIZEN" if is_resend else "FIR_REGISTERED_AND_SENT",
+                remarks=f"{override_prefix}FIR {alert.fir_number} sent directly to citizen mobile app ({alert.phone_number}). {alert.fir_remarks}",
             )
-
-        auth_name = f"{officer.user.first_name} {officer.user.last_name}".strip() or officer.user.username
-        remarks = str(request.data.get('remarks', '')).strip()
-        is_resend = bool(alert.fir_sent_at)
-
-        if not alert.fir_number:
-            dist_code = alert.district.code if alert.district else 'MH'
-            year = timezone.localtime(alert.created_at).year if alert.created_at else timezone.now().year
-            alert.fir_number = f"MH-{dist_code}-{year}-{alert.id:04d}"
-
-        alert.fir_sent_at = timezone.now()
-        alert.fir_remarks = remarks or alert.fir_remarks or f"Official FIR / CAD incident report registered by {officer.station_name}."
-        alert.fir_officer_name = auth_name
-        alert.fir_officer_badge = officer.badge_id
-        alert.fir_station = officer.station_name
-
-        if not alert.assigned_officer:
-            alert.assigned_officer = officer
-            alert.officer_badge = officer.badge_id
-            alert.officer_name = auth_name
-            alert.officer_station = officer.station_name
-
-        alert.save()
-
-        DispatchAuditLog.objects.create(
-            sos_alert=alert,
-            officer=officer,
-            officer_badge=officer.badge_id,
-            officer_name=auth_name,
-            officer_station=officer.station_name,
-            action_type="FIR_RESENT_TO_CITIZEN" if is_resend else "FIR_REGISTERED_AND_SENT",
-            remarks=f"FIR {alert.fir_number} sent directly to citizen mobile app ({alert.phone_number}). {alert.fir_remarks}",
-        )
 
         refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
         return Response({
@@ -883,14 +1007,110 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
         })
 
     @action(detail=True, methods=['post'])
-    def citizen_safe(self, request, pk=None):
-        """Allow the citizen who triggered an active SOS alert to mark themselves safe."""
+    def toggle_strobe(self, request, pk=None):
+        """
+        Officer-controlled synchronized strobe/siren/flashlight locator beacon.
+        ONLY the handling officer (or senior State HQ rank) can turn it off!
+        """
+        officer = resolve_officer_from_request(request)
+        if not officer:
+            return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        with transaction.atomic():
+            alert = SOSAlert.objects.select_for_update().select_related('district').get(pk=pk)
+            allowed, err_msg, is_override = _can_modify_alert(officer, alert)
+            if not allowed:
+                return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
+
+            auth_name = _officer_full_name(officer)
+            active_flag = request.data.get('active')
+            if active_flag is None:
+                target_active = not alert.strobe_active
+            else:
+                target_active = bool(active_flag) if isinstance(active_flag, bool) else str(active_flag).lower() in ('true', '1', 'yes', 'on')
+
+            alert.strobe_active = target_active
+            if target_active:
+                alert.strobe_triggered_at = timezone.now()
+                alert.strobe_triggered_by = f"Officer {auth_name} ({officer.badge_id})"
+            if not alert.assigned_officer_id:
+                alert.assigned_officer = officer
+                alert.officer_badge = officer.badge_id
+                alert.officer_name = auth_name
+                alert.officer_station = officer.station_name
+            alert.save()
+
+            override_prefix = "[SENIOR OVERRIDE] " if is_override else ""
+            DispatchAuditLog.objects.create(
+                sos_alert=alert,
+                officer=officer,
+                officer_badge=officer.badge_id,
+                officer_name=auth_name,
+                officer_station=officer.station_name,
+                action_type="STROBE_BEACON_ACTIVATED" if target_active else "STROBE_BEACON_DEACTIVATED",
+                remarks=(
+                    f"{override_prefix}Locator strobe, siren & flashlight activated on citizen phone for ground unit visibility."
+                    if target_active
+                    else f"{override_prefix}Locator strobe, siren & flashlight turned off by handling officer {auth_name} ({officer.badge_id})."
+                ),
+            )
+
+        refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
+        return Response({
+            "message": "Strobe alert ACTIVATED on citizen phone." if target_active else "Strobe alert turned OFF.",
+            "strobe_active": alert.strobe_active,
+            "alert": self.get_serializer(refreshed).data,
+        })
+
+    @action(detail=True, methods=['post'])
+    def activate_strobe(self, request, pk=None):
+        """
+        Allow citizen to turn ON synchronized locator strobe/siren/flashlight.
+        By security design, citizens CANNOT turn it OFF — only the handling officer can!
+        """
         alert = self.get_object()
         req_tail = _digits_tail10(request.data.get('phone_number', ''))
         alert_tail = _digits_tail10(alert.phone_number)
         if req_tail and alert_tail and req_tail != alert_tail:
             return Response(
                 {"error": "Phone number verification mismatch."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not alert.strobe_active:
+            alert.strobe_active = True
+            alert.strobe_triggered_at = timezone.now()
+            alert.strobe_triggered_by = f"Citizen {alert.user_name}"
+            alert.save()
+            DispatchAuditLog.objects.create(
+                sos_alert=alert,
+                officer_badge="CITIZEN_APP",
+                officer_name=alert.user_name,
+                officer_station="Mobile Client Strobe Beacon",
+                action_type="STROBE_BEACON_ACTIVATED",
+                remarks="Citizen activated locator strobe, siren & flashlight. Only handling officer can turn it off.",
+            )
+
+        return Response({
+            "message": "Locator strobe activated. Only the handling officer can turn it off.",
+            "strobe_active": True,
+        })
+
+    @action(detail=True, methods=['post'])
+    def citizen_safe(self, request, pk=None):
+        """Allow the citizen who triggered an active SOS alert to mark themselves safe (does NOT silence officer strobe)."""
+        alert = self.get_object()
+        req_tail = _digits_tail10(request.data.get('phone_number', ''))
+        alert_tail = _digits_tail10(alert.phone_number)
+        if req_tail and alert_tail and req_tail != alert_tail:
+            return Response(
+                {"error": "Phone number verification mismatch."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if alert.strobe_active:
+            return Response(
+                {"error": "Strobe alert is active. Only the handling officer can turn off the strobe and clear this alert."},
                 status=status.HTTP_403_FORBIDDEN,
             )
 

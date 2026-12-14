@@ -1256,6 +1256,224 @@
   color: #f87171;
 }
 
+/* Single-Officer Case Lock, Dispatch ETA & Synchronized Strobe Styles */
+.btn-claim-case {
+  background: linear-gradient(135deg, #f59e0b, #d97706);
+  color: #0b1120;
+  border: none;
+  padding: 7px 12px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 900;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.btn-strobe-control {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  border: 1px solid #ef4444;
+  padding: 7px 12px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 900;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.btn-strobe-control.active {
+  background: #ef4444;
+  color: #ffffff;
+  animation: strobePulseOfficer 0.8s infinite alternate;
+}
+
+.btn-strobe-control:disabled,
+.btn-call-citizen:disabled,
+.btn-export-dossier:disabled,
+.btn-protocol:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+@keyframes strobePulseOfficer {
+  0% { background: #dc2626; box-shadow: 0 0 14px rgba(239, 68, 68, 0.9); }
+  100% { background: #1d4ed8; box-shadow: 0 0 14px rgba(59, 130, 246, 0.9); }
+}
+
+.strobe-active-officer-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  margin-bottom: 6px;
+  color: #ffffff;
+  font-size: 0.74rem;
+  border: 1.5px solid #ffffff;
+  animation: strobePulseOfficer 0.7s infinite alternate;
+}
+
+.btn-strobe-stop-inline {
+  background: #ffffff;
+  color: #991b1b;
+  border: none;
+  border-radius: 5px;
+  padding: 6px 12px;
+  font-size: 0.72rem;
+  font-weight: 900;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.case-locked-warning-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+  font-size: 0.73rem;
+}
+
+.senior-override-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-size: 0.72rem;
+}
+
+.btn-takeover-case {
+  background: #f59e0b;
+  color: #0b1120;
+  border: none;
+  border-radius: 5px;
+  padding: 5px 10px;
+  font-size: 0.7rem;
+  font-weight: 900;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.dispatch-unit-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  color: #93c5fd;
+  font-size: 0.73rem;
+}
+
+.card-strobe-live-badge {
+  margin-top: 5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  color: #ffffff;
+  font-size: 0.65rem;
+  font-weight: 900;
+  animation: strobePulseOfficer 0.75s infinite alternate;
+}
+
+.card-eta-badge {
+  margin-top: 5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(59, 130, 246, 0.16);
+  border: 1px solid rgba(59, 130, 246, 0.4);
+  color: #93c5fd;
+  font-size: 0.66rem;
+  font-weight: 800;
+}
+
+.card-officer-assigned.owned-by-me {
+  color: #34d399;
+}
+
+.card-officer-assigned.locked-other {
+  color: #fbbf24;
+}
+
+.dispatch-modal-box {
+  background: #08111e;
+  border: 1.5px solid #38bdf8;
+  box-shadow: 0 0 32px rgba(56, 189, 248, 0.25);
+  border-radius: 12px;
+  width: 92%;
+  max-width: 480px;
+  overflow: hidden;
+}
+
+.dispatch-modal-body {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dispatch-label {
+  color: #94a3b8;
+  font-size: 0.72rem;
+  font-weight: 700;
+  margin-top: 4px;
+}
+
+.dispatch-input {
+  width: 100%;
+  flex: none;
+  padding: 8px 11px;
+  font-size: 0.8rem;
+}
+
+.eta-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.eta-chip {
+  background: #0f172a;
+  border: 1px solid #334155;
+  color: #cbd5e1;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 0.74rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.eta-chip.active {
+  background: #0284c7;
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+
+.eta-custom-input {
+  width: 72px;
+  min-width: 64px;
+  flex: none;
+  padding: 6px 8px;
+  text-align: center;
+}
+
 .btn-done:hover {
   background: #334155;
   color: #ffffff;

@@ -208,3 +208,72 @@ class SafeZoneIntegrationTests(APITestCase):
         }, format='json')
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(EmergencyContact.objects.count(), 1)
+
+    def test_single_officer_case_lock_eta_and_strobe_controls(self):
+        # Second officer inside the SAME PUN district
+        u_pun2 = User.objects.create_user(username='vikram', password='strong_pun2_pwd', first_name='Vikram', last_name='Deshmukh')
+        PoliceOfficer.objects.create(
+            user=u_pun2, badge_id='MH-PUN-201', rank='API',
+            station_name='PCMC CAD', district=self.pun, is_state_admin=False,
+            phone_number='+91 98200 12345',
+        )
+
+        # Citizen triggers SOS in Pune
+        r_sos = self.client.post('/api/sos/', {
+            'user_name': 'Karjat Citizen', 'phone_number': '+91 91111 22222',
+            'latitude': 18.6186, 'longitude': 73.7481, 'trigger_method': 'SOS',
+        }, format='json')
+        self.assertEqual(r_sos.status_code, 201)
+        aid = r_sos.json()['id']
+
+        tok_pun1 = self._login_badge('MH-PUN-019', 'strong_pun_pwd')
+        tok_pun2 = self._login_badge('MH-PUN-201', 'strong_pun2_pwd')
+        tok_hq = self._login_badge('MH-STATE-HQ', 'strong_hq_pwd')
+
+        # Officer 1 claims & locks the case
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {tok_pun1}')
+        r_claim = self.client.post(f'/api/sos/{aid}/claim_case/', {}, format='json')
+        self.assertEqual(r_claim.status_code, 200)
+        self.assertEqual(r_claim.json()['alert']['officer_badge'], 'MH-PUN-019')
+
+        # Officer 1 dispatches ground unit with ETA & phone
+        r_disp = self.client.patch(f'/api/sos/{aid}/update_status/', {
+            'status': 'CONFIRMED_DISPATCH',
+            'action_type': 'PATROL_DISPATCHED',
+            'dispatch_eta_minutes': 8,
+            'ground_officer_name': 'PSI Kiran More',
+            'ground_officer_phone': '+91 98200 77777',
+        }, format='json')
+        self.assertEqual(r_disp.status_code, 200)
+        self.assertEqual(r_disp.json()['alert']['dispatch_eta_minutes'], 8)
+        self.assertEqual(r_disp.json()['alert']['ground_officer_name'], 'PSI Kiran More')
+        self.assertEqual(r_disp.json()['alert']['ground_officer_phone'], '+91 98200 77777')
+
+        # Officer 2 (SAME district!) is BLOCKED from modifying, claiming, sending FIR, or resolving
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {tok_pun2}')
+        self.assertEqual(self.client.patch(f'/api/sos/{aid}/update_status/', {'status': 'RESOLVED'}, format='json').status_code, 403)
+        self.assertEqual(self.client.post(f'/api/sos/{aid}/claim_case/', {}, format='json').status_code, 403)
+        self.assertEqual(self.client.post(f'/api/sos/{aid}/send_fir/', {'remarks': 'nope'}, format='json').status_code, 403)
+
+        # Citizen activates strobe -> cannot clear alert via citizen_safe while strobe is active
+        self.client.credentials()
+        self.assertEqual(self.client.post(f'/api/sos/{aid}/activate_strobe/', {'phone_number': '9111122222'}, format='json').status_code, 200)
+        self.assertEqual(self.client.post(f'/api/sos/{aid}/citizen_safe/', {'phone_number': '9111122222'}, format='json').status_code, 403)
+
+        # Citizen polling returns ETA, ground officer phone, and strobe_active=True
+        poll = self.client.get(f'/api/sos/{aid}/').json()
+        self.assertTrue(poll['strobe_active'])
+        self.assertEqual(poll['dispatch_eta_minutes'], 8)
+        self.assertEqual(poll['ground_officer_phone'], '+91 98200 77777')
+
+        # Officer 2 CANNOT turn off Officer 1's strobe
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {tok_pun2}')
+        self.assertEqual(self.client.post(f'/api/sos/{aid}/toggle_strobe/', {'active': False}, format='json').status_code, 403)
+
+        # Senior rank (State HQ DGP) CAN override strobe & resolve
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {tok_hq}')
+        r_off = self.client.post(f'/api/sos/{aid}/toggle_strobe/', {'active': False}, format='json')
+        self.assertEqual(r_off.status_code, 200)
+        self.assertFalse(r_off.json()['strobe_active'])
+        r_res = self.client.patch(f'/api/sos/{aid}/update_status/', {'status': 'RESOLVED', 'action_type': 'CASE_RESOLVED'}, format='json')
+        self.assertEqual(r_res.status_code, 200)
