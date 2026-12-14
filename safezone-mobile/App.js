@@ -1,0 +1,2247 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  StyleSheet, 
+  Text, 
+  View, 
+  TouchableOpacity, 
+  TextInput,
+  StatusBar, 
+  Alert,
+  Vibration,
+  Modal,
+  ScrollView,
+  ActivityIndicator,
+  Linking,
+  Dimensions,
+  Platform
+} from 'react-native';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as Location from 'expo-location';
+import { Accelerometer } from 'expo-sensors';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+const { width } = Dimensions.get('window');
+
+// Default Active Gateway (supports local LAN IP or full https:// cloud URL via EXPO_PUBLIC_API_URL)
+const DEFAULT_SERVER_IP = (process.env.EXPO_PUBLIC_API_URL || '').trim() || '10.11.202.85';
+
+function buildApiBase(serverInput) {
+  let raw = String(serverInput || DEFAULT_SERVER_IP).trim().replace(/\/+$/, '');
+  if (!raw) raw = DEFAULT_SERVER_IP;
+  // Already a full http(s) URL (e.g. https://safezone-api.onrender.com or https://.../api)
+  if (/^https?:\/\//i.test(raw)) {
+    return raw.toLowerCase().endsWith('/api') ? raw : `${raw}/api`;
+  }
+  // Bare cloud hostname (e.g. safezone-api.onrender.com) -> HTTPS
+  if (/[a-zA-Z]/.test(raw) && raw.includes('.') && !raw.includes(':')) {
+    return `https://${raw}/api`;
+  }
+  // Bare local IPv4 address (e.g. 10.11.202.85) -> HTTP :8000
+  if (raw.includes(':')) {
+    return `http://${raw}/api`;
+  }
+  return `http://${raw}:8000/api`;
+}
+
+function formatGatewayLabel(serverInput) {
+  return buildApiBase(serverInput).replace(/\/api$/i, '');
+}
+
+function formatDateTime(iso) {
+  if (!iso) return 'N/A';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  });
+}
+
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <SurakshaApp />
+    </SafeAreaProvider>
+  );
+}
+
+function SurakshaApp() {
+  const insets = useSafeAreaInsets();
+
+  // Navigation Tabs: 'SOS', 'GUARDIANS', 'RADAR', 'SETTINGS'
+  const [activeTab, setActiveTab] = useState('SOS');
+
+  // Citizen Profile & Network
+  const [userName, setUserName] = useState('');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [serverIp, setServerIp] = useState(DEFAULT_SERVER_IP);
+  const [isProfileSet, setIsProfileSet] = useState(false);
+  const [showEditModal, setShowEditModal] = useState(false);
+
+  // 5 Emergency Guardians / Contacts
+  const [guardians, setGuardians] = useState([]);
+  const [showAddGuardianModal, setShowAddGuardianModal] = useState(false);
+  const [guardianName, setGuardianName] = useState('');
+  const [guardianPhone, setGuardianPhone] = useState('');
+  const [guardianRelation, setGuardianRelation] = useState('Parent');
+
+  // Live GPS Location & Address
+  const [location, setLocation] = useState(null);
+  const [addressText, setAddressText] = useState('Acquiring high-precision GPS lock...');
+  const [isLocating, setIsLocating] = useState(true);
+
+  // AI Neighborhood Safety Radar State
+  const [aiRiskData, setAiRiskData] = useState(null);
+  const [nearbyZones, setNearbyZones] = useState([]);
+  const [loadingRadar, setLoadingRadar] = useState(false);
+
+  // SOS Distress State & Live Police Status
+  const [sosStatus, setSosStatus] = useState('IDLE'); // 'IDLE', 'SENDING', 'SENT', 'ERROR'
+  const [lastAlertId, setLastAlertId] = useState(null);
+  const [lastAlertCreatedAt, setLastAlertCreatedAt] = useState(null);
+  const [policeStatusBadge, setPoliceStatusBadge] = useState(null);
+  const [gatewayOnline, setGatewayOnline] = useState(null); // null | true | false
+
+  // Official Police FIR Records received directly from CAD Portal
+  const [firRecords, setFirRecords] = useState([]);
+  const [selectedFir, setSelectedFir] = useState(null);
+
+  // Visual Strobe & Haptic Deterrent + Fake Call State
+  const [isSirenActive, setIsSirenActive] = useState(false);
+  const [strobeFlashOn, setStrobeFlashOn] = useState(false);
+  const [showFakeCallModal, setShowFakeCallModal] = useState(false);
+  const [fakeCallTimer, setFakeCallTimer] = useState(0);
+  const [isFakeCallActive, setIsFakeCallActive] = useState(false);
+
+  // =========================================================================
+  // LIVE REFS (SOLVES JAVASCRIPT CLOSURE STALE STATE IN SENSORS)
+  // =========================================================================
+  const userNameRef = useRef('');
+  const phoneNumberRef = useRef('');
+  const locationRef = useRef(null);
+  const addressTextRef = useRef('');
+  const serverIpRef = useRef(DEFAULT_SERVER_IP);
+  const lastAlertIdRef = useRef(null);
+  const lastPoliceStatusRef = useRef('PENDING');
+  const sosStatusRef = useRef('IDLE');
+  const locationWatcherRef = useRef(null);
+  const seenFirKeysRef = useRef(new Set());
+  const firStorageLoadedRef = useRef(false);
+
+  // Keep refs synchronized on every render
+  userNameRef.current = userName;
+  phoneNumberRef.current = phoneNumber;
+  locationRef.current = location;
+  addressTextRef.current = addressText;
+  serverIpRef.current = serverIp;
+  lastAlertIdRef.current = lastAlertId;
+  sosStatusRef.current = sosStatus;
+
+  // Anti-False-Alarm Shake Sensor Refs
+  const shakeCountRef = useRef(0);
+  const lastShakeTimeRef = useRef(0);
+  const isCooldownRef = useRef(false);
+  const lastAccelMagRef = useRef(1.0);
+  const startupGracePeriodRef = useRef(Date.now() + 3000); // 3.0s startup grace
+
+  const checkGatewayHealth = async (ipOverride = null) => {
+    const apiBase = buildApiBase(ipOverride || serverIpRef.current);
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      const res = await fetch(`${apiBase}/districts/`, { signal: controller.signal });
+      clearTimeout(timer);
+      setGatewayOnline(res.ok);
+    } catch (e) {
+      setGatewayOnline(false);
+    }
+  };
+
+  // 1. Initial Loaders
+  useEffect(() => {
+    loadSettings().then(() => {
+      loadGuardians();
+      checkGatewayHealth();
+    });
+    startLocationEngine();
+    const cleanupShake = initSmartShakeSensor();
+
+    return () => {
+      cleanupShake && cleanupShake();
+      if (locationWatcherRef.current) {
+        locationWatcherRef.current.remove();
+        locationWatcherRef.current = null;
+      }
+      Vibration.cancel();
+    };
+  }, []);
+
+  // Visual strobe blinker while Deterrent Alert is active
+  useEffect(() => {
+    if (!isSirenActive) {
+      setStrobeFlashOn(false);
+      return;
+    }
+    const flashTimer = setInterval(() => setStrobeFlashOn(prev => !prev), 280);
+    return () => clearInterval(flashTimer);
+  }, [isSirenActive]);
+
+  // 2. Fetch AI Risk & Safety Zones when entering Radar tab
+  useEffect(() => {
+    if (activeTab === 'RADAR') {
+      fetchRadarAnalytics();
+    }
+  }, [activeTab, location, serverIp]);
+
+  // 3. Robust Real-Time Police Status Polling (Resolves, Dispatches, False Alarms)
+  useEffect(() => {
+    let syncInterval;
+
+    const pollPoliceStatus = async () => {
+      const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
+      let alertId = lastAlertIdRef.current;
+
+      // Load persisted seen FIR keys once so restarts don't re-alert old FIRs
+      if (!firStorageLoadedRef.current) {
+        try {
+          const savedKeys = await AsyncStorage.getItem('@seen_fir_keys');
+          if (savedKeys) {
+            const parsed = JSON.parse(savedKeys);
+            if (Array.isArray(parsed)) {
+              seenFirKeysRef.current = new Set(parsed);
+            }
+          }
+        } catch (e) {}
+        firStorageLoadedRef.current = true;
+      }
+
+      // Always sync citizen alerts by phone so FIRs sent after resolution still arrive immediately
+      if (phoneNumberRef.current) {
+        try {
+          const cleanDigits = (phoneNumberRef.current || '').replace(/[^0-9]/g, '');
+          if (cleanDigits.length >= 7) {
+            const res = await fetch(`${buildApiBase(activeIp)}/sos/?phone_number=${encodeURIComponent(cleanDigits.slice(-10))}`);
+            if (res.ok) {
+              setGatewayOnline(true);
+              const list = await res.json();
+              if (Array.isArray(list)) {
+                if (!alertId && list.length > 0) {
+                  const latest = list[0];
+                  if (latest.status === 'PENDING' || latest.status === 'CALLING' || latest.status === 'CONFIRMED_DISPATCH') {
+                    alertId = latest.id;
+                    setLastAlertId(latest.id);
+                    setLastAlertCreatedAt(latest.created_at || null);
+                    lastAlertIdRef.current = latest.id;
+                    setSosStatus('SENT');
+                  }
+                }
+
+                // Detect newly registered / resent Official FIRs for this citizen
+                const withFir = list.filter(item => Boolean(item.fir_sent_at));
+                setFirRecords(withFir);
+                let newlyArrived = null;
+                for (const item of withFir) {
+                  const firKey = `${item.id}:${item.fir_sent_at}`;
+                  if (!seenFirKeysRef.current.has(firKey)) {
+                    seenFirKeysRef.current.add(firKey);
+                    if (!newlyArrived) newlyArrived = item;
+                  }
+                }
+                if (newlyArrived) {
+                  try {
+                    const recentKeys = Array.from(seenFirKeysRef.current).slice(-50);
+                    await AsyncStorage.setItem('@seen_fir_keys', JSON.stringify(recentKeys));
+                  } catch (e) {}
+                  Vibration.vibrate([0, 400, 150, 400]);
+                  Alert.alert(
+                    '📄 Official Police FIR Received',
+                    `FIR No: ${newlyArrived.fir_number || `#${newlyArrived.id}`}\nStation: ${newlyArrived.fir_station || newlyArrived.district_name || 'Police Control Desk'}\nOfficer: ${newlyArrived.fir_officer_name || newlyArrived.officer_name || 'Duty Officer'} (${newlyArrived.fir_officer_badge || newlyArrived.officer_badge || 'CAD'})\nSOS Date & Time: ${formatDateTime(newlyArrived.created_at)}\nFIR Sent: ${formatDateTime(newlyArrived.fir_sent_at)}\n\n${newlyArrived.fir_remarks || 'Official incident report has been registered.'}`,
+                    [
+                      { text: 'Later', style: 'cancel' },
+                      { text: 'View FIR', onPress: () => setSelectedFir(newlyArrived) },
+                    ]
+                  );
+                }
+              }
+            }
+          }
+        } catch (e) {}
+      }
+
+      if (!alertId) return;
+
+      try {
+        const res = await fetch(`${buildApiBase(activeIp)}/sos/${alertId}/`);
+        if (res.ok) {
+          setGatewayOnline(true);
+          const data = await res.json();
+          if (data.created_at) setLastAlertCreatedAt(data.created_at);
+          const prevStatus = lastPoliceStatusRef.current;
+          const currentStatus = data.status;
+
+          if (currentStatus !== prevStatus) {
+            lastPoliceStatusRef.current = currentStatus;
+
+            // 1. PATROL DISPATCHED TRANSITION
+            if (currentStatus === 'CONFIRMED_DISPATCH') {
+              Vibration.vibrate([0, 500, 200, 500, 200, 500]);
+              setPoliceStatusBadge(`🚓 PATROL DISPATCHED (${data.officer_name || 'Quick Response Unit'})`);
+              Alert.alert(
+                '🚓 POLICE PATROL DISPATCHED!',
+                `Duty Officer [${data.officer_name || 'Inspector'} - ${data.officer_badge || 'HQ'}] has verified your emergency and dispatched a Quick Response Patrol vehicle to your location (${data.latitude.toFixed(4)}, ${data.longitude.toFixed(4)}).\nReported: ${formatDateTime(data.created_at)}\n\nRemain in a safe location.`,
+                [{ text: 'Acknowledged' }]
+              );
+            }
+
+            // 2. CALLING TRANSITION
+            else if (currentStatus === 'CALLING') {
+              setPoliceStatusBadge(`📞 POLICE CALLING CITIZEN (${data.officer_name || 'Officer'})`);
+              Alert.alert(
+                '📞 Police Verification Call Inbound',
+                `Duty Officer [${data.officer_name || 'Dispatcher'}] is dialing your mobile (${data.phone_number}) to verify your safety status. Please answer immediately.`,
+                [{ text: 'OK' }]
+              );
+            }
+
+            // 3. FALSE ALARM TRANSITION
+            else if (currentStatus === 'FALSE_ALARM') {
+              setSosStatus('IDLE');
+              setLastAlertId(null);
+              setLastAlertCreatedAt(null);
+              lastAlertIdRef.current = null;
+              setPoliceStatusBadge(null);
+              lastPoliceStatusRef.current = 'IDLE';
+              Alert.alert(
+                '⚠️ Alert Cleared: False Alarm',
+                `Duty Officer [${data.officer_name || 'Dispatcher'}] marked accidental trigger. Distress beacon has been cleared and reset.`,
+                [{ text: 'Acknowledged' }]
+              );
+            }
+
+            // 4. RESOLVED TRANSITION
+            else if (currentStatus === 'RESOLVED') {
+              setSosStatus('IDLE');
+              setLastAlertId(null);
+              setLastAlertCreatedAt(null);
+              lastAlertIdRef.current = null;
+              setPoliceStatusBadge(null);
+              lastPoliceStatusRef.current = 'IDLE';
+              Alert.alert(
+                '🟢 Emergency Case Resolved',
+                `Duty Officer [${data.officer_name || 'Dispatcher'}] confirmed patrol arrived and citizen is safe. Distress beacon has been closed.`,
+                [{ text: 'All Clear' }]
+              );
+            }
+          }
+        }
+      } catch (e) {
+        // Silent catch for background poll
+      }
+    };
+
+    syncInterval = setInterval(pollPoliceStatus, 2000);
+    return () => clearInterval(syncInterval);
+  }, []);
+
+  // 4. Fake Call Timer
+  useEffect(() => {
+    let timer;
+    if (isFakeCallActive) {
+      timer = setInterval(() => setFakeCallTimer(prev => prev + 1), 1000);
+    }
+    return () => clearInterval(timer);
+  }, [isFakeCallActive]);
+
+  // --- Settings & Guardians Storage ---
+  const loadSettings = async () => {
+    try {
+      const storedName = await AsyncStorage.getItem('@user_name');
+      const storedPhone = await AsyncStorage.getItem('@user_phone');
+      const storedIp = await AsyncStorage.getItem('@server_ip');
+
+      // Preserve cloud HTTPS URLs, custom hostnames, or active local LAN IPs
+      const isCloudOrCustom = storedIp && (/^https?:\/\//i.test(storedIp) || /[a-zA-Z]/.test(storedIp));
+      if (storedIp && (isCloudOrCustom || storedIp.startsWith('10.11.') || storedIp === DEFAULT_SERVER_IP)) {
+        setServerIp(storedIp);
+        serverIpRef.current = storedIp;
+      } else {
+        setServerIp(DEFAULT_SERVER_IP);
+        serverIpRef.current = DEFAULT_SERVER_IP;
+        await AsyncStorage.setItem('@server_ip', DEFAULT_SERVER_IP);
+      }
+
+      if (storedName && storedPhone) {
+        setUserName(storedName);
+        setPhoneNumber(storedPhone);
+        userNameRef.current = storedName;
+        phoneNumberRef.current = storedPhone;
+        setIsProfileSet(true);
+      } else {
+        // Set default profile for review demo
+        const defaultName = 'Sneha Gavandi';
+        const defaultPhone = '+91 99237 86789';
+        setUserName(defaultName);
+        setPhoneNumber(defaultPhone);
+        userNameRef.current = defaultName;
+        phoneNumberRef.current = defaultPhone;
+        setIsProfileSet(true);
+        await AsyncStorage.setItem('@user_name', defaultName);
+        await AsyncStorage.setItem('@user_phone', defaultPhone);
+      }
+    } catch (e) {
+      console.log('Error loading settings', e);
+    }
+  };
+
+  const saveSettings = async (name, phone, ip) => {
+    if (!name.trim() || !phone.trim()) {
+      Alert.alert('Required Fields', 'Please enter your name and emergency mobile number.');
+      return;
+    }
+    const cleanIp = ip.trim() || DEFAULT_SERVER_IP;
+    await AsyncStorage.setItem('@user_name', name.trim());
+    await AsyncStorage.setItem('@user_phone', phone.trim());
+    await AsyncStorage.setItem('@server_ip', cleanIp);
+
+    setUserName(name.trim());
+    setPhoneNumber(phone.trim());
+    setServerIp(cleanIp);
+    userNameRef.current = name.trim();
+    phoneNumberRef.current = phone.trim();
+    serverIpRef.current = cleanIp;
+
+    setIsProfileSet(true);
+    setShowEditModal(false);
+    checkGatewayHealth(cleanIp);
+    Alert.alert('Settings Saved', `Citizen: ${name.trim()}\nGateway: ${formatGatewayLabel(cleanIp)}`);
+  };
+
+  const syncGuardianToBackend = async (guardian) => {
+    const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
+    const cPhone = phoneNumberRef.current || '+91 99237 86789';
+    try {
+      const res = await fetch(`${buildApiBase(activeIp)}/contacts/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          citizen_phone: cPhone,
+          name: guardian.name,
+          phone_number: guardian.phone,
+          relationship: guardian.relation || 'Guardian',
+          is_primary: true,
+        }),
+      });
+      if (res.ok) {
+        const created = await res.json();
+        return created.id;
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  const loadGuardians = async () => {
+    try {
+      const stored = await AsyncStorage.getItem('@emergency_contacts');
+      let list;
+      if (stored) {
+        list = JSON.parse(stored);
+      } else {
+        list = [
+          { id: '1', name: 'Papa', phone: '+91 98220 11111', relation: 'Father' },
+          { id: '2', name: 'Mummy', phone: '+91 98220 22222', relation: 'Mother' },
+          { id: '3', name: 'Rohan (Roommate)', phone: '+91 98220 33333', relation: 'Hostel Friend' },
+        ];
+        await AsyncStorage.setItem('@emergency_contacts', JSON.stringify(list));
+      }
+      setGuardians(list);
+      // Best-effort sync defaults to backend EmergencyContact table
+      for (const g of list) {
+        if (!g.backendId) {
+          const bid = await syncGuardianToBackend(g);
+          if (bid) g.backendId = bid;
+        }
+      }
+      await AsyncStorage.setItem('@emergency_contacts', JSON.stringify([...list]));
+      setGuardians([...list]);
+    } catch (e) {
+      console.log('Error loading guardians', e);
+    }
+  };
+
+  const addGuardian = async () => {
+    if (!guardianName.trim() || !guardianPhone.trim()) {
+      Alert.alert('Required Fields', 'Please enter guardian name and phone number.');
+      return;
+    }
+    if (guardians.length >= 5) {
+      Alert.alert('Limit Reached', 'You can register up to 5 Emergency Guardians.');
+      return;
+    }
+
+    const newGuardian = {
+      id: Date.now().toString(),
+      name: guardianName.trim(),
+      phone: guardianPhone.trim(),
+      relation: guardianRelation.trim(),
+    };
+    const backendId = await syncGuardianToBackend(newGuardian);
+    if (backendId) newGuardian.backendId = backendId;
+
+    const updated = [...guardians, newGuardian];
+    setGuardians(updated);
+    await AsyncStorage.setItem('@emergency_contacts', JSON.stringify(updated));
+
+    setGuardianName('');
+    setGuardianPhone('');
+    setShowAddGuardianModal(false);
+    Alert.alert('Guardian Added', `${newGuardian.name} registered & synced. Total: ${updated.length}/5 Guardians.`);
+  };
+
+  const removeGuardian = async (id) => {
+    const target = guardians.find(g => g.id === id);
+    if (target?.backendId) {
+      const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
+      try {
+        await fetch(`${buildApiBase(activeIp)}/contacts/${target.backendId}/`, { method: 'DELETE' });
+      } catch (e) {}
+    }
+    const updated = guardians.filter(g => g.id !== id);
+    setGuardians(updated);
+    await AsyncStorage.setItem('@emergency_contacts', JSON.stringify(updated));
+  };
+
+  const handleLogout = () => {
+    Alert.alert(
+      'Switch Citizen Account',
+      'Do you want to switch or log out of this citizen account? You can enter a new citizen profile.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Switch Account',
+          style: 'destructive',
+          onPress: async () => {
+            await AsyncStorage.removeItem('@user_name');
+            await AsyncStorage.removeItem('@user_phone');
+            setUserName('');
+            setPhoneNumber('');
+            userNameRef.current = '';
+            phoneNumberRef.current = '';
+            setIsProfileSet(false);
+            setSosStatus('IDLE');
+            setLastAlertId(null);
+            lastAlertIdRef.current = null;
+            setShowEditModal(true);
+          }
+        }
+      ]
+    );
+  };
+
+  // --- Real-time High-Precision GPS Engine ---
+  const startLocationEngine = async () => {
+    try {
+      let { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== 'granted') {
+        setAddressText('GPS Permission Denied. Please enable location.');
+        setIsLocating(false);
+        return;
+      }
+
+      // Fast initial lock
+      let lastKnown = await Location.getLastKnownPositionAsync({});
+      if (lastKnown && lastKnown.coords) {
+        setLocation(lastKnown.coords);
+        locationRef.current = lastKnown.coords;
+        reverseGeocodeCoords(lastKnown.coords.latitude, lastKnown.coords.longitude);
+      }
+
+      // Continuous high-accuracy position watcher
+      const watcher = await Location.watchPositionAsync(
+        {
+          accuracy: Location.Accuracy.Balanced,
+          timeInterval: 2500,
+          distanceInterval: 4,
+        },
+        (newLoc) => {
+          if (newLoc && newLoc.coords) {
+            setLocation(newLoc.coords);
+            locationRef.current = newLoc.coords;
+            reverseGeocodeCoords(newLoc.coords.latitude, newLoc.coords.longitude);
+            setIsLocating(false);
+          }
+        }
+      );
+
+      locationWatcherRef.current = watcher;
+    } catch (err) {
+      console.warn('GPS Engine error:', err);
+      setIsLocating(false);
+    }
+  };
+
+  const reverseGeocodeCoords = async (lat, lng) => {
+    try {
+      let results = await Location.reverseGeocodeAsync({ latitude: lat, longitude: lng });
+      if (results && results.length > 0) {
+        const item = results[0];
+        const parts = [
+          item.name,
+          item.street,
+          item.district || item.subregion,
+          item.city || item.region
+        ].filter(Boolean);
+        const fullAddr = parts.join(', ');
+        setAddressText(fullAddr);
+        addressTextRef.current = fullAddr;
+      } else {
+        const fallback = `Lat: ${lat.toFixed(5)}, Lng: ${lng.toFixed(5)}`;
+        setAddressText(fallback);
+        addressTextRef.current = fallback;
+      }
+    } catch (e) {
+      const fallback = `GPS: ${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+      setAddressText(fallback);
+      addressTextRef.current = fallback;
+    }
+  };
+
+  // --- Smart Anti-False-Alarm Shake Detection (Always uses Live Refs) ---
+  const initSmartShakeSensor = () => {
+    const VIOLENT_JERK_THRESHOLD = 2.4;
+
+    const subscription = Accelerometer.addListener(data => {
+      if (Date.now() < startupGracePeriodRef.current) return;
+      if (isCooldownRef.current) return;
+
+      const { x, y, z } = data;
+      const currentMag = Math.sqrt(x * x + y * y + z * z);
+      const jerk = Math.abs(currentMag - lastAccelMagRef.current);
+      lastAccelMagRef.current = currentMag;
+
+      if (jerk > VIOLENT_JERK_THRESHOLD) {
+        const now = Date.now();
+        if (now - lastShakeTimeRef.current < 1600) {
+          shakeCountRef.current += 1;
+        } else {
+          shakeCountRef.current = 1;
+        }
+        lastShakeTimeRef.current = now;
+
+        if (shakeCountRef.current >= 3) {
+          shakeCountRef.current = 0;
+          isCooldownRef.current = true;
+          // Trigger with live refs
+          triggerSOS('Emergency Shake Gesture (Triple Violent Jerk)');
+          setTimeout(() => {
+            isCooldownRef.current = false;
+          }, 8000);
+        }
+      }
+    });
+
+    Accelerometer.setUpdateInterval(75);
+    return () => subscription && subscription.remove();
+  };
+
+  // --- AI Neighborhood Radar & Safe Zones ---
+  const fetchRadarAnalytics = async () => {
+    setLoadingRadar(true);
+    const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
+    try {
+      const now = new Date();
+      const currentHour = now.getHours();
+      const lat = locationRef.current ? locationRef.current.latitude : 18.61863;
+      const lng = locationRef.current ? locationRef.current.longitude : 73.74808;
+
+      const riskRes = await fetch(
+        `${buildApiBase(activeIp)}/predict-risk/?hour=${currentHour}&lat=${lat}&lng=${lng}`
+      );
+      if (riskRes.ok) {
+        setGatewayOnline(true);
+        const data = await riskRes.json();
+        setAiRiskData({ ...data.prediction, params: data.parameters });
+      }
+
+      const zonesRes = await fetch(`${buildApiBase(activeIp)}/safety-zones/?lat=${lat}&lng=${lng}`);
+      if (zonesRes.ok) {
+        const zones = await zonesRes.json();
+        setNearbyZones(zones);
+      }
+    } catch (e) {
+      setGatewayOnline(false);
+      console.warn('Radar fetch error:', e);
+    } finally {
+      setLoadingRadar(false);
+    }
+  };
+
+  // --- Emergency SOS Beacon Dispatcher ---
+  const triggerSOS = async (method = 'Manual SOS Button') => {
+    if (sosStatusRef.current === 'SENDING') return;
+    sosStatusRef.current = 'SENDING';
+    setSosStatus('SENDING');
+    Vibration.vibrate([0, 500, 200, 500, 200, 500]);
+
+    // 1. Resolve User Name & Phone from live ref or storage (Never 'Citizen User')
+    let currentName = userNameRef.current;
+    let currentPhone = phoneNumberRef.current;
+    let currentIp = serverIpRef.current || DEFAULT_SERVER_IP;
+
+    if (!currentName || !currentPhone) {
+      currentName = (await AsyncStorage.getItem('@user_name')) || 'Sneha Gavandi';
+      currentPhone = (await AsyncStorage.getItem('@user_phone')) || '+91 99237 86789';
+    }
+
+    // 2. Resolve Exact Live Coordinates
+    let currentLat = locationRef.current ? locationRef.current.latitude : 18.61863;
+    let currentLng = locationRef.current ? locationRef.current.longitude : 73.74808;
+
+    try {
+      const fresh = await Promise.race([
+        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+        new Promise((_, reject) => setTimeout(() => reject('timeout'), 2500))
+      ]);
+      if (fresh && fresh.coords) {
+        currentLat = fresh.coords.latitude;
+        currentLng = fresh.coords.longitude;
+        setLocation(fresh.coords);
+        locationRef.current = fresh.coords;
+      }
+    } catch (e) {
+      if (!locationRef.current) {
+        const lastKnown = await Location.getLastKnownPositionAsync({});
+        if (lastKnown && lastKnown.coords) {
+          currentLat = lastKnown.coords.latitude;
+          currentLng = lastKnown.coords.longitude;
+          setLocation(lastKnown.coords);
+          locationRef.current = lastKnown.coords;
+        }
+      }
+    }
+
+    const mapsUrl = `https://maps.google.com/?q=${currentLat.toFixed(5)},${currentLng.toFixed(5)}`;
+    const currentAddress = addressTextRef.current || 'Tathawade, Pimpri-Chinchwad, Pune';
+    const sosMessage = `🚨 EMERGENCY SOS ALERT from ${currentName}!\nI am in danger and need urgent help.\n📍 Live Location: ${currentAddress}\n🗺️ Google Maps: ${mapsUrl}\nPolice 112 CAD has been dispatched.`;
+
+    // 3. Transmit to Police CAD Gateway with automatic LAN fallback
+    try {
+      let response;
+      try {
+        response = await fetch(`${buildApiBase(currentIp)}/sos/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            user_name: currentName,
+            phone_number: currentPhone,
+            latitude: currentLat,
+            longitude: currentLng,
+            trigger_method: method,
+            status: 'PENDING'
+          }),
+        });
+      } catch (err) {
+        if (currentIp !== DEFAULT_SERVER_IP) {
+          // Self-heal and retry on default gateway
+          response = await fetch(`${buildApiBase(DEFAULT_SERVER_IP)}/sos/`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              user_name: currentName,
+              phone_number: currentPhone,
+              latitude: currentLat,
+              longitude: currentLng,
+              trigger_method: method,
+              status: 'PENDING'
+            }),
+          });
+          setServerIp(DEFAULT_SERVER_IP);
+          serverIpRef.current = DEFAULT_SERVER_IP;
+          await AsyncStorage.setItem('@server_ip', DEFAULT_SERVER_IP);
+        } else {
+          throw err;
+        }
+      }
+
+      if (response && response.ok) {
+        setGatewayOnline(true);
+        const data = await response.json();
+        setSosStatus('SENT');
+        sosStatusRef.current = 'SENT';
+        setLastAlertId(data.id);
+        setLastAlertCreatedAt(data.created_at || new Date().toISOString());
+        lastAlertIdRef.current = data.id;
+        lastPoliceStatusRef.current = 'PENDING';
+        setPoliceStatusBadge('📡 DISTRESS BEACON ACTIVE ON POLICE CAD DESK');
+
+        const guardianPhones = guardians.map(g => g.phone).join(',');
+        const smsSep = Platform.OS === 'ios' ? '&' : '?';
+        Alert.alert(
+          '🚨 EMERGENCY SOS TRANSMITTED',
+          `Your distress beacon has reached Police CAD HQ.\n\nCitizen: ${currentName} (${currentPhone})\nAssigned District: ${data.district_name || data.district_code || 'Auto-Routed'}\nDate & Time: ${formatDateTime(data.created_at || new Date().toISOString())}\nGPS: ${currentLat.toFixed(5)}, ${currentLng.toFixed(5)}\nLocality: ${currentAddress}\n\nBroadcast dispatch to ${guardians.length} Guardians ready.`,
+          [
+            {
+              text: `SMS ${guardians.length} Guardians`,
+              onPress: () => {
+                if (guardians.length > 0) {
+                  Linking.openURL(`sms:${guardianPhones}${smsSep}body=${encodeURIComponent(sosMessage)}`).catch(() => {});
+                }
+              },
+            },
+            { text: 'OK' },
+          ]
+        );
+      } else {
+        setSosStatus('ERROR');
+        sosStatusRef.current = 'ERROR';
+      }
+    } catch (error) {
+      setGatewayOnline(false);
+      setSosStatus('ERROR');
+      sosStatusRef.current = 'ERROR';
+      Alert.alert(
+        'Connection Error',
+        `Could not connect to Police Gateway at ${formatGatewayLabel(currentIp)}.\nCheck IP or HTTPS URL in ⚙️ Settings.`
+      );
+    }
+  };
+
+  const handleCitizenSafeReset = async () => {
+    const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
+    const alertId = lastAlertIdRef.current;
+    if (alertId) {
+      try {
+        await fetch(`${buildApiBase(activeIp)}/sos/${alertId}/citizen_safe/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone_number: phoneNumberRef.current }),
+        });
+      } catch (e) {}
+    }
+    setSosStatus('IDLE');
+    sosStatusRef.current = 'IDLE';
+    setLastAlertId(null);
+    lastAlertIdRef.current = null;
+    lastPoliceStatusRef.current = 'IDLE';
+    setPoliceStatusBadge(null);
+  };
+
+  // --- Test Guardian Broadcast ---
+  const testGuardianBroadcast = () => {
+    if (guardians.length === 0) {
+      Alert.alert('No Guardians', 'Please add at least 1 Emergency Guardian.');
+      return;
+    }
+    const currentLat = locationRef.current ? locationRef.current.latitude : 18.61863;
+    const currentLng = locationRef.current ? locationRef.current.longitude : 73.74808;
+    const mapsUrl = `https://maps.google.com/?q=${currentLat.toFixed(5)},${currentLng.toFixed(5)}`;
+    const testMsg = `⚠️ [TEST ALERT] Suraksha 24/7 Safety Check from ${userName || 'Sneha Gavandi'}.\nLive GPS: ${mapsUrl}\nLocality: ${addressText}.\nThis is a verification test.`;
+
+    const phones = guardians.map(g => g.phone).join(',');
+    const smsSep = Platform.OS === 'ios' ? '&' : '?';
+    Alert.alert(
+      'Guardian SOS Broadcast',
+      `Dispatch test alert to all ${guardians.length} Guardians:\n` + guardians.map(g => `• ${g.name} (${g.relation})`).join('\n'),
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Send SMS',
+          onPress: () => Linking.openURL(`sms:${phones}${smsSep}body=${encodeURIComponent(testMsg)}`).catch(() => {}),
+        },
+        {
+          text: 'WhatsApp',
+          onPress: () => Linking.openURL(`whatsapp://send?text=${encodeURIComponent(testMsg)}`).catch(() => Alert.alert('WhatsApp Not Installed')),
+        },
+      ]
+    );
+  };
+
+  // --- Screen Strobe & Haptic Deterrent ---
+  const toggleSiren = () => {
+    if (isSirenActive) {
+      Vibration.cancel();
+      setIsSirenActive(false);
+    } else {
+      setIsSirenActive(true);
+      Vibration.vibrate([0, 300, 100, 300, 100, 500], true);
+    }
+  };
+
+  // --- Fake Escape Call Generator ---
+  const triggerFakeCall = () => {
+    setShowFakeCallModal(true);
+    setIsFakeCallActive(false);
+    setFakeCallTimer(0);
+    Vibration.vibrate([0, 800, 600, 800, 600, 800], true);
+  };
+
+  const acceptFakeCall = () => {
+    Vibration.cancel();
+    setIsFakeCallActive(true);
+  };
+
+  const endFakeCall = () => {
+    Vibration.cancel();
+    setIsFakeCallActive(false);
+    setShowFakeCallModal(false);
+    setFakeCallTimer(0);
+  };
+
+  return (
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 10) }]}>
+      <StatusBar barStyle="light-content" backgroundColor="#070e19" />
+
+      {/* Top Header */}
+      <View style={styles.header}>
+        <View>
+          <View style={styles.titleRow}>
+            <Text style={styles.appTitle}>SURAKSHA 24/7</Text>
+            <Text style={styles.hindiTitle}>सुरक्षा AI</Text>
+          </View>
+          <Text style={styles.subTitle}>Women & Citizen Emergency Network</Text>
+        </View>
+        <View style={styles.userBadge}>
+          <Text style={styles.badgeName}>{userName || 'Sneha Gavandi'}</Text>
+          <Text style={styles.badgeStatus}>🟢 Shield Active</Text>
+        </View>
+      </View>
+
+      {/* Main Tab Content Body (Takes full remaining space) */}
+      <View style={styles.tabBody}>
+        {/* ==================== TAB 1: SOS SHIELD ==================== */}
+        {activeTab === 'SOS' && (
+          <ScrollView style={styles.scrollArea} contentContainerStyle={styles.tabContent} showsVerticalScrollIndicator={false}>
+            {/* Visual Emergency Strobe Banner when Deterrent Active */}
+            {isSirenActive && (
+              <TouchableOpacity
+                style={[styles.strobeAlertBanner, strobeFlashOn ? styles.strobeBlue : styles.strobeRed]}
+                onPress={toggleSiren}
+              >
+                <Text style={styles.strobeAlertText}>🚨 VISUAL STROBE &amp; HAPTIC DETERRENT ACTIVE • TAP TO STOP</Text>
+              </TouchableOpacity>
+            )}
+
+            {/* Live Police Dispatch Status Banner */}
+            {policeStatusBadge && (
+              <View style={styles.policeStatusBanner}>
+                <Text style={styles.policeStatusBannerText}>{policeStatusBadge}</Text>
+              </View>
+            )}
+
+            {/* Live GPS Fix Card */}
+            <View style={styles.card}>
+              <View style={styles.cardHeaderRow}>
+                <Text style={styles.cardHeaderTitle}>📍 Live Satellite Positioning</Text>
+                {isLocating ? <ActivityIndicator size="small" color="#00d2ff" /> : <Text style={styles.liveTag}>LIVE GPS</Text>}
+              </View>
+              <Text style={styles.addressText}>{addressText}</Text>
+              {location && (
+                <Text style={styles.coordText}>
+                  Lat: {location.latitude.toFixed(5)}  |  Lng: {location.longitude.toFixed(5)}
+                </Text>
+              )}
+            </View>
+
+            {/* Smart Shake Status */}
+            <View style={styles.card}>
+              <View style={styles.cardHeaderRow}>
+                <Text style={styles.cardHeaderTitle}>⚡ Anti-False-Alarm Shake Detection</Text>
+                <Text style={styles.activeTag}>ARMED</Text>
+              </View>
+              <Text style={styles.cardDesc}>
+                Requires 3 deliberate violent jerks in 1.5s. Walking or pocket handling will not trigger false alarms.
+              </Text>
+            </View>
+
+            {/* Giant SOS Panic Button */}
+            <View style={styles.sosContainer}>
+              <TouchableOpacity 
+                style={[
+                  styles.giantSosButton, 
+                  sosStatus === 'SENT' && styles.giantSosButtonActive,
+                  isSirenActive && styles.giantSosButtonSiren
+                ]}
+                activeOpacity={0.85}
+                onPress={() => triggerSOS('Manual SOS Button')}
+              >
+                <Text style={styles.sosEmoji}>🚨</Text>
+                <Text style={styles.sosTitle}>EMERGENCY</Text>
+                <Text style={styles.sosSub}>
+                  {sosStatus === 'SENDING' ? 'TRANSMITTING...' : sosStatus === 'SENT' ? 'BEACON ACTIVE' : 'SOS SIGNAL'}
+                </Text>
+              </TouchableOpacity>
+
+              {/* Reset / I Am Safe Button */}
+              {sosStatus === 'SENT' && (
+                <TouchableOpacity
+                  style={styles.btnResetSos}
+                  onPress={handleCitizenSafeReset}
+                >
+                  <Text style={styles.btnResetSosText}>🟢 I Am Safe • Clear Distress Beacon</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {/* Tactical Quick Action Toolset */}
+            <View style={styles.toolsRow}>
+              <TouchableOpacity
+                style={[styles.toolBtn, isSirenActive && styles.toolBtnActive]}
+                onPress={toggleSiren}
+              >
+                <Text style={styles.toolIcon}>🚨</Text>
+                <Text style={styles.toolLabel}>{isSirenActive ? 'Stop Deterrent' : 'Strobe Alert'}</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.toolBtn}
+                onPress={triggerFakeCall}
+              >
+                <Text style={styles.toolIcon}>📞</Text>
+                <Text style={styles.toolLabel}>Fake Escape Call</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.toolBtn}
+                onPress={() => Linking.openURL('tel:112')}
+              >
+                <Text style={styles.toolIcon}>🛡️</Text>
+                <Text style={styles.toolLabel}>Call 112</Text>
+              </TouchableOpacity>
+            </View>
+
+            {/* Official Police FIR Records Card (Sent from Police CAD) */}
+            {firRecords.length > 0 && (
+              <View style={styles.firCard}>
+                <View style={styles.cardHeaderRow}>
+                  <Text style={styles.firCardHeaderTitle}>📄 Official Police FIR Records</Text>
+                  <Text style={styles.firCountTag}>{firRecords.length} FILED</Text>
+                </View>
+                {firRecords.slice(0, 3).map(fir => (
+                  <TouchableOpacity
+                    key={fir.id}
+                    style={styles.firListItem}
+                    activeOpacity={0.8}
+                    onPress={() => setSelectedFir(fir)}
+                  >
+                    <View style={styles.firListRow}>
+                      <Text style={styles.firNumberText}>{fir.fir_number || `DOSSIER #${fir.id}`}</Text>
+                      <Text style={styles.firViewTag}>VIEW ➔</Text>
+                    </View>
+                    <Text style={styles.firMetaText}>
+                      {fir.district_name || fir.district_code} • {fir.status.replace('_', ' ')}
+                    </Text>
+                    <Text style={styles.firTimeText}>
+                      SOS: {formatDateTime(fir.created_at)}
+                    </Text>
+                    <Text style={styles.firTimeText}>
+                      Sent: {formatDateTime(fir.fir_sent_at)}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
+
+            {/* Connected Gateway Info */}
+            <View style={styles.networkFooter}>
+              <Text style={styles.networkStatusText}>
+                {sosStatus === 'SENT'
+                  ? `🚨 Distress Beacon #${lastAlertId || ''} Active on Police CAD${lastAlertCreatedAt ? `\n📅 ${formatDateTime(lastAlertCreatedAt)}` : ''}`
+                  : gatewayOnline === true
+                    ? '✅ Connected to Maharashtra Police CAD Gateway'
+                    : gatewayOnline === false
+                      ? '🔴 CAD Gateway Offline • Check Wi-Fi & IP in ⚙️ Settings'
+                      : '🔄 Checking Maharashtra Police CAD Gateway...'}
+              </Text>
+              <Text style={styles.networkIpText}>Gateway: {formatGatewayLabel(serverIp)}</Text>
+            </View>
+          </ScrollView>
+        )}
+
+        {/* ==================== TAB 2: 5 GUARDIANS (EMERGENCY CONTACTS) ==================== */}
+        {activeTab === 'GUARDIANS' && (
+          <ScrollView style={styles.scrollArea} contentContainerStyle={styles.tabContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.sectionHeaderRow}>
+              <View>
+                <Text style={styles.sectionTitle}>5 Emergency Guardians</Text>
+                <Text style={styles.sectionSub}>Auto-notified with your live GPS location during SOS</Text>
+              </View>
+              {guardians.length < 5 && (
+                <TouchableOpacity 
+                  style={styles.btnAddGuardian}
+                  onPress={() => setShowAddGuardianModal(true)}
+                >
+                  <Text style={styles.btnAddGuardianText}>➕ Add</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {guardians.map((g, idx) => (
+              <View key={g.id || idx} style={styles.guardianCard}>
+                <View style={styles.guardianAvatar}>
+                  <Text style={styles.guardianAvatarText}>{g.name.charAt(0).toUpperCase()}</Text>
+                </View>
+                <View style={styles.guardianInfo}>
+                  <Text style={styles.guardianName}>{g.name}</Text>
+                  <Text style={styles.guardianPhone}>{g.phone}</Text>
+                  <Text style={styles.guardianRelation}>Relationship: {g.relation}</Text>
+                </View>
+                <TouchableOpacity 
+                  style={styles.btnRemoveGuardian}
+                  onPress={() => removeGuardian(g.id)}
+                >
+                  <Text style={styles.btnRemoveText}>✕</Text>
+                </TouchableOpacity>
+              </View>
+            ))}
+
+            {/* One-Tap Test Broadcast to all 5 Guardians */}
+            <TouchableOpacity 
+              style={styles.btnTestBroadcast}
+              onPress={testGuardianBroadcast}
+            >
+              <Text style={styles.btnTestBroadcastText}>⚡ Broadcast Test SOS to All Guardians</Text>
+            </TouchableOpacity>
+          </ScrollView>
+        )}
+
+        {/* ==================== TAB 3: SAFETY RADAR (AI RISK) ==================== */}
+        {activeTab === 'RADAR' && (
+          <ScrollView style={styles.scrollArea} contentContainerStyle={styles.tabContent} showsVerticalScrollIndicator={false}>
+            {/* Dynamic AI Safety Score Card */}
+            <View style={styles.card}>
+              <View style={styles.cardHeaderRow}>
+                <Text style={styles.cardHeaderTitle}>🤖 AI Neighborhood Risk Score</Text>
+                {loadingRadar && <ActivityIndicator size="small" color="#00d2ff" />}
+              </View>
+
+              {aiRiskData ? (
+                <View style={styles.radarScoreBox}>
+                  <View style={[styles.radarScoreCircle, aiRiskData.safety_level === 'SAFE' ? styles.safeBorder : aiRiskData.safety_level === 'MODERATE' ? styles.moderateBorder : styles.unsafeBorder]}>
+                    <Text style={styles.radarScoreValue}>{aiRiskData.safety_score_pct}%</Text>
+                    <Text style={styles.radarScoreLabel}>SAFETY</Text>
+                  </View>
+                  <View style={styles.radarScoreDetails}>
+                    <Text style={[styles.riskLevelTag, aiRiskData.safety_level === 'SAFE' ? styles.safeText : aiRiskData.safety_level === 'MODERATE' ? styles.moderateText : styles.unsafeText]}>
+                      {aiRiskData.safety_level} RISK ZONE
+                    </Text>
+                    <Text style={styles.radarSubText}>
+                      {aiRiskData.params?.nearest_zone
+                        ? `Near ${aiRiskData.params.nearest_zone} • Nearby incidents: ${aiRiskData.params.incident_count} • Light ${aiRiskData.params.lighting_score}/10`
+                        : 'Based on GPS location, hour, lighting, and nearby incident density.'}
+                    </Text>
+                    <Text style={styles.modelTag}>{aiRiskData.model_used}</Text>
+                  </View>
+                </View>
+              ) : (
+                <Text style={styles.cardDesc}>Connecting to Machine Learning Risk Engine...</Text>
+              )}
+            </View>
+
+            {/* List of Verified Safe Havens & Caution Zones */}
+            <Text style={styles.radarSectionTitle}>Nearby Verified Safety Zones & Caution Spots</Text>
+            {nearbyZones.map((z) => (
+              <View key={z.id} style={styles.zoneCard}>
+                <View style={styles.zoneTop}>
+                  <Text style={styles.zoneName}>{z.area_name}</Text>
+                  <View style={[styles.zoneBadge, z.safety_level === 'SAFE' ? styles.safeBg : z.safety_level === 'MODERATE' ? styles.moderateBg : styles.unsafeBg]}>
+                    <Text style={styles.zoneBadgeText}>{z.safety_level}</Text>
+                  </View>
+                </View>
+                {z.distance_km != null && (
+                  <Text style={styles.zoneDistanceText}>📍 {z.distance_km} km away from your location</Text>
+                )}
+                <Text style={styles.zoneDesc}>{z.description || 'Verified area in police records.'}</Text>
+                <Text style={styles.zoneIncidents}>Past Reports: {z.incident_count}</Text>
+              </View>
+            ))}
+          </ScrollView>
+        )}
+
+        {/* ==================== TAB 4: SETTINGS & GATEWAY ==================== */}
+        {activeTab === 'SETTINGS' && (
+          <ScrollView style={styles.scrollArea} contentContainerStyle={styles.tabContent} showsVerticalScrollIndicator={false}>
+            <View style={styles.card}>
+              <Text style={styles.cardHeaderTitle}>Citizen Profile</Text>
+              <Text style={styles.profileField}>Name: <Text style={styles.boldText}>{userName || 'Sneha Gavandi'}</Text></Text>
+              <Text style={styles.profileField}>Phone: <Text style={styles.boldText}>{phoneNumber || '+91 99237 86789'}</Text></Text>
+              <Text style={styles.profileField}>Hostel / City: <Text style={styles.boldText}>Tathawade, Pimpri-Chinchwad, Pune</Text></Text>
+            </View>
+
+            <View style={styles.card}>
+              <Text style={styles.cardHeaderTitle}>Police 112 CAD Gateway Network</Text>
+              <Text style={styles.cardDesc}>
+                Enter your local Wi-Fi IP for LAN testing, or a full https:// URL when connected to the deployed cloud server.
+              </Text>
+              <Text style={styles.profileField}>Current Gateway: <Text style={styles.boldText}>{formatGatewayLabel(serverIp)}</Text></Text>
+            </View>
+
+            <TouchableOpacity 
+              style={styles.btnActionSecondary}
+              onPress={() => setShowEditModal(true)}
+            >
+              <Text style={styles.btnActionText}>⚙️ Edit Profile & Change Server IP</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity 
+              style={styles.btnLogoutAction}
+              onPress={handleLogout}
+            >
+              <Text style={styles.btnLogoutText}>🚪 Switch Citizen Account</Text>
+            </TouchableOpacity>
+          </ScrollView>
+        )}
+      </View>
+
+      {/* =========================================================================
+          BOTTOM NAVIGATION BAR (SOLID DOCK ELEVATED ABOVE ANDROID SOFT KEYS)
+          ========================================================================= */}
+      <View style={[styles.bottomNav, { paddingBottom: Math.max(insets.bottom, 16) }]}>
+        <TouchableOpacity 
+          style={[styles.navItem, activeTab === 'SOS' && styles.navItemActive]}
+          onPress={() => setActiveTab('SOS')}
+          activeOpacity={0.7}
+        >
+          <Text style={styles.navIcon}>🚨</Text>
+          <Text style={[styles.navText, activeTab === 'SOS' && styles.navTextActive]}>SOS Shield</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity 
+          style={[styles.navItem, activeTab === 'GUARDIANS' && styles.navItemActive]}
+          onPress={() => setActiveTab('GUARDIANS')}
+          activeOpacity={0.7}
+        >
+          <Text style={styles.navIcon}>👥</Text>
+          <Text style={[styles.navText, activeTab === 'GUARDIANS' && styles.navTextActive]}>Guardians ({guardians.length})</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity 
+          style={[styles.navItem, activeTab === 'RADAR' && styles.navItemActive]}
+          onPress={() => setActiveTab('RADAR')}
+          activeOpacity={0.7}
+        >
+          <Text style={styles.navIcon}>🗺️</Text>
+          <Text style={[styles.navText, activeTab === 'RADAR' && styles.navTextActive]}>Safety Radar</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity 
+          style={[styles.navItem, activeTab === 'SETTINGS' && styles.navItemActive]}
+          onPress={() => setActiveTab('SETTINGS')}
+          activeOpacity={0.7}
+        >
+          <Text style={styles.navIcon}>⚙️</Text>
+          <Text style={[styles.navText, activeTab === 'SETTINGS' && styles.navTextActive]}>Settings</Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* ==================== MODAL: ADD GUARDIAN ==================== */}
+      <Modal visible={showAddGuardianModal} animationType="slide" transparent={true}>
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalBox}>
+            <Text style={styles.modalHeaderTitle}>Add Emergency Guardian</Text>
+            <Text style={styles.modalHeaderSub}>This contact will receive automated SMS & WhatsApp with live GPS coordinates.</Text>
+
+            <Text style={styles.inputLabel}>Guardian Full Name</Text>
+            <TextInput 
+              style={styles.modalInput}
+              placeholder="e.g. Papa / Priya Sharma"
+              placeholderTextColor="#64748b"
+              value={guardianName}
+              onChangeText={setGuardianName}
+            />
+
+            <Text style={styles.inputLabel}>Guardian Mobile Number</Text>
+            <TextInput 
+              style={styles.modalInput}
+              placeholder="+91 98765 43210"
+              placeholderTextColor="#64748b"
+              keyboardType="phone-pad"
+              value={guardianPhone}
+              onChangeText={setGuardianPhone}
+            />
+
+            <Text style={styles.inputLabel}>Relationship</Text>
+            <TextInput 
+              style={styles.modalInput}
+              placeholder="e.g. Mother / Father / Roommate"
+              placeholderTextColor="#64748b"
+              value={guardianRelation}
+              onChangeText={setGuardianRelation}
+            />
+
+            <View style={styles.modalButtonRow}>
+              <TouchableOpacity 
+                style={styles.btnModalCancel}
+                onPress={() => setShowAddGuardianModal(false)}
+              >
+                <Text style={styles.btnModalCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity 
+                style={styles.btnModalSave}
+                onPress={addGuardian}
+              >
+                <Text style={styles.btnModalSaveText}>Add Guardian</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ==================== MODAL: PROFILE & IP SETTINGS ==================== */}
+      <Modal visible={showEditModal} animationType="fade" transparent={true}>
+        <View style={styles.modalOverlay}>
+          <ScrollView contentContainerStyle={styles.modalScroll}>
+            <View style={styles.modalBox}>
+              <Text style={styles.modalHeaderTitle}>Citizen Setup & Gateway</Text>
+              <Text style={styles.modalHeaderSub}>Registered profile dispatched to Police CAD desk during emergency.</Text>
+
+              <Text style={styles.inputLabel}>Your Full Name</Text>
+              <TextInput 
+                style={styles.modalInput}
+                placeholder="Sneha Gavandi"
+                placeholderTextColor="#64748b"
+                value={userName}
+                onChangeText={setUserName}
+              />
+
+              <Text style={styles.inputLabel}>Emergency Mobile Number</Text>
+              <TextInput 
+                style={styles.modalInput}
+                placeholder="+91 99237 86789"
+                placeholderTextColor="#64748b"
+                keyboardType="phone-pad"
+                value={phoneNumber}
+                onChangeText={setPhoneNumber}
+              />
+
+              <Text style={styles.inputLabel}>Police Server IP or Cloud HTTPS URL</Text>
+              <TextInput 
+                style={styles.modalInput}
+                placeholder="e.g. https://safezone-api.onrender.com or 10.11.202.85"
+                placeholderTextColor="#64748b"
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={serverIp}
+                onChangeText={setServerIp}
+              />
+              <Text style={styles.ipHintText}>Default Gateway: {DEFAULT_SERVER_IP}</Text>
+
+              <View style={styles.modalButtonRow}>
+                {isProfileSet && (
+                  <TouchableOpacity 
+                    style={styles.btnModalCancel}
+                    onPress={() => setShowEditModal(false)}
+                  >
+                    <Text style={styles.btnModalCancelText}>Cancel</Text>
+                  </TouchableOpacity>
+                )}
+                <TouchableOpacity 
+                  style={styles.btnModalSave}
+                  onPress={() => saveSettings(userName, phoneNumber, serverIp)}
+                >
+                  <Text style={styles.btnModalSaveText}>Save Profile</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </ScrollView>
+        </View>
+      </Modal>
+
+      {/* ==================== MODAL: OFFICIAL POLICE FIR COPY ==================== */}
+      <Modal visible={Boolean(selectedFir)} animationType="slide" transparent={true}>
+        <View style={styles.modalOverlay}>
+          <ScrollView contentContainerStyle={styles.modalScroll}>
+            {selectedFir && (
+              <View style={styles.modalBox}>
+                <Text style={styles.modalHeaderTitle}>📄 Official Police FIR Copy</Text>
+                <Text style={styles.modalHeaderSub}>Maharashtra State Police • 112 CAD Digital Record</Text>
+
+                <View style={styles.firDetailBlock}>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>FIR Number: </Text>{selectedFir.fir_number || `DOSSIER #${selectedFir.id}`}</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>Case Status: </Text>{selectedFir.status.replace('_', ' ')}</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>SOS Date &amp; Time: </Text>{formatDateTime(selectedFir.created_at)}</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>FIR Sent On: </Text>{formatDateTime(selectedFir.fir_sent_at)}</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>Jurisdiction: </Text>{selectedFir.district_name || selectedFir.district_code}</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>Police Station: </Text>{selectedFir.fir_station || selectedFir.officer_station || 'Control Room'}</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>Filing Officer: </Text>{selectedFir.fir_officer_name || selectedFir.officer_name || 'Duty Officer'} ({selectedFir.fir_officer_badge || selectedFir.officer_badge || 'CAD'})</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>Citizen: </Text>{selectedFir.user_name} ({selectedFir.phone_number})</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>GPS Coordinates: </Text>{Number(selectedFir.latitude).toFixed(5)}, {Number(selectedFir.longitude).toFixed(5)}</Text>
+                  <Text style={styles.firDetailLine}><Text style={styles.firDetailLabel}>Trigger Method: </Text>{selectedFir.trigger_method}</Text>
+                </View>
+
+                <View style={styles.firRemarksBox}>
+                  <Text style={styles.firRemarksTitle}>Officer Remarks / Instructions:</Text>
+                  <Text style={styles.firRemarksBody}>
+                    {selectedFir.fir_remarks || 'Official FIR / CAD incident report registered and forwarded to your mobile app.'}
+                  </Text>
+                </View>
+
+                <TouchableOpacity
+                  style={styles.btnModalSave}
+                  onPress={() => setSelectedFir(null)}
+                >
+                  <Text style={styles.btnModalSaveText}>Close FIR Copy</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </ScrollView>
+        </View>
+      </Modal>
+
+      {/* ==================== MODAL: FAKE ESCAPE CALL ==================== */}
+      <Modal visible={showFakeCallModal} animationType="slide" transparent={false}>
+        <View style={styles.fakeCallScreen}>
+          {!isFakeCallActive ? (
+            <View style={styles.fakeCallIncoming}>
+              <View style={styles.fakeCallAvatar}>
+                <Text style={styles.fakeCallAvatarText}>{(guardians[0]?.name || 'D').charAt(0).toUpperCase()}</Text>
+              </View>
+              <Text style={styles.fakeCallerName}>{guardians[0]?.name || 'Dad (Home)'}</Text>
+              <Text style={styles.fakeCallerNumber}>{guardians[0]?.phone || '+91 98220 11111'}</Text>
+              <Text style={styles.fakeCallStatus}>Incoming Call...</Text>
+
+              <View style={styles.fakeCallActionRow}>
+                <TouchableOpacity style={styles.btnDeclineCall} onPress={endFakeCall}>
+                  <Text style={styles.fakeCallActionIcon}>📞</Text>
+                  <Text style={styles.fakeCallActionText}>Decline</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.btnAcceptCall} onPress={acceptFakeCall}>
+                  <Text style={styles.fakeCallActionIcon}>📞</Text>
+                  <Text style={styles.fakeCallActionText}>Accept</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : (
+            <View style={styles.fakeCallActive}>
+              <View style={styles.fakeCallAvatar}>
+                <Text style={styles.fakeCallAvatarText}>{(guardians[0]?.name || 'D').charAt(0).toUpperCase()}</Text>
+              </View>
+              <Text style={styles.fakeCallerName}>{guardians[0]?.name || 'Dad (Home)'}</Text>
+              <Text style={styles.fakeCallTimer}>
+                {String(Math.floor(fakeCallTimer / 60)).padStart(2, '0')}:{String(fakeCallTimer % 60).padStart(2, '0')}
+              </Text>
+              <Text style={styles.fakeCallNotice}>Speak into phone naturally to safely exit the situation.</Text>
+
+              <TouchableOpacity style={styles.btnEndCall} onPress={endFakeCall}>
+                <Text style={styles.fakeCallActionIcon}>📞</Text>
+                <Text style={styles.fakeCallActionText}>End Call</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#070e19',
+  },
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 10,
+    backgroundColor: '#0c1626',
+    borderBottomWidth: 1.5,
+    borderBottomColor: '#1a2b42',
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 6,
+  },
+  appTitle: {
+    color: '#00d2ff',
+    fontSize: 15,
+    fontWeight: '900',
+    letterSpacing: 1.2,
+  },
+  hindiTitle: {
+    color: '#f59e0b',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  subTitle: {
+    color: '#94a3b8',
+    fontSize: 11,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  userBadge: {
+    alignItems: 'flex-end',
+  },
+  badgeName: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  badgeStatus: {
+    color: '#10b981',
+    fontSize: 10,
+    fontWeight: '700',
+    marginTop: 1,
+  },
+  tabBody: {
+    flex: 1,
+  },
+  scrollArea: {
+    flex: 1,
+  },
+  tabContent: {
+    padding: 16,
+    paddingBottom: 24,
+  },
+  policeStatusBanner: {
+    backgroundColor: 'rgba(239, 68, 68, 0.2)',
+    borderWidth: 1.5,
+    borderColor: '#ef4444',
+    borderRadius: 10,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    marginBottom: 10,
+    alignItems: 'center',
+  },
+  policeStatusBannerText: {
+    color: '#fca5a5',
+    fontSize: 12,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+    textAlign: 'center',
+  },
+  strobeAlertBanner: {
+    borderRadius: 10,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    marginBottom: 10,
+    alignItems: 'center',
+    borderWidth: 2,
+    borderColor: '#ffffff',
+  },
+  strobeRed: { backgroundColor: '#dc2626' },
+  strobeBlue: { backgroundColor: '#2563eb' },
+  strobeAlertText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+    textAlign: 'center',
+  },
+  card: {
+    backgroundColor: '#0d1829',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#1e3350',
+    marginBottom: 12,
+  },
+  cardHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 4,
+  },
+  cardHeaderTitle: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  liveTag: {
+    color: '#10b981',
+    fontSize: 10,
+    fontWeight: '800',
+    backgroundColor: 'rgba(16, 185, 129, 0.15)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  activeTag: {
+    color: '#00d2ff',
+    fontSize: 10,
+    fontWeight: '800',
+    backgroundColor: 'rgba(0, 210, 255, 0.15)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  addressText: {
+    color: '#38bdf8',
+    fontSize: 13,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+  coordText: {
+    color: '#94a3b8',
+    fontSize: 11,
+    fontFamily: Platform.OS === 'android' ? 'monospace' : 'Courier',
+    marginTop: 4,
+  },
+  cardDesc: {
+    color: '#94a3b8',
+    fontSize: 12,
+    lineHeight: 16,
+    marginTop: 2,
+  },
+  sosContainer: {
+    alignItems: 'center',
+    marginVertical: 14,
+  },
+  giantSosButton: {
+    width: 196,
+    height: 196,
+    borderRadius: 98,
+    backgroundColor: '#dc2626',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#ef4444',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.85,
+    shadowRadius: 26,
+    elevation: 25,
+    borderWidth: 6,
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+  },
+  giantSosButtonActive: {
+    backgroundColor: '#991b1b',
+    borderColor: '#ef4444',
+  },
+  giantSosButtonSiren: {
+    backgroundColor: '#f59e0b',
+    borderColor: '#ffffff',
+  },
+  sosEmoji: {
+    fontSize: 40,
+    marginBottom: 2,
+  },
+  sosTitle: {
+    color: '#ffffff',
+    fontSize: 22,
+    fontWeight: '900',
+    letterSpacing: 1.5,
+  },
+  sosSub: {
+    color: 'rgba(255, 255, 255, 0.85)',
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 1.8,
+    marginTop: 2,
+  },
+  btnResetSos: {
+    marginTop: 14,
+    backgroundColor: '#10b981',
+    paddingVertical: 10,
+    paddingHorizontal: 18,
+    borderRadius: 20,
+    shadowColor: '#10b981',
+    shadowOpacity: 0.5,
+    shadowRadius: 10,
+    elevation: 6,
+  },
+  btnResetSosText: {
+    color: '#042215',
+    fontWeight: '800',
+    fontSize: 12,
+  },
+  toolsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginVertical: 10,
+  },
+  toolBtn: {
+    flex: 1,
+    backgroundColor: '#112238',
+    paddingVertical: 12,
+    borderRadius: 12,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#1d3b60',
+  },
+  toolBtnActive: {
+    backgroundColor: '#f59e0b',
+    borderColor: '#ffffff',
+  },
+  toolIcon: {
+    fontSize: 20,
+    marginBottom: 4,
+  },
+  toolLabel: {
+    color: '#cbd5e1',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  networkFooter: {
+    alignItems: 'center',
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#152438',
+  },
+  networkStatusText: {
+    color: '#38bdf8',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  networkIpText: {
+    color: '#64748b',
+    fontSize: 10,
+    fontFamily: Platform.OS === 'android' ? 'monospace' : 'Courier',
+    marginTop: 2,
+  },
+  boldText: {
+    fontWeight: '700',
+    color: '#ffffff',
+  },
+  // --- Guardians Tab Styles ---
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  sectionTitle: {
+    color: '#ffffff',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  sectionSub: {
+    color: '#94a3b8',
+    fontSize: 11,
+    marginTop: 1,
+  },
+  btnAddGuardian: {
+    backgroundColor: '#2563eb',
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 8,
+  },
+  btnAddGuardianText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  guardianCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#0d1829',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#1a2e47',
+    marginBottom: 8,
+  },
+  guardianAvatar: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: 'rgba(0, 210, 255, 0.15)',
+    borderWidth: 1,
+    borderColor: '#00d2ff',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 12,
+  },
+  guardianAvatarText: {
+    color: '#00d2ff',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  guardianInfo: {
+    flex: 1,
+  },
+  guardianName: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  guardianPhone: {
+    color: '#38bdf8',
+    fontSize: 12,
+    marginTop: 1,
+  },
+  guardianRelation: {
+    color: '#94a3b8',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  btnRemoveGuardian: {
+    padding: 8,
+  },
+  btnRemoveText: {
+    color: '#ef4444',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  btnTestBroadcast: {
+    backgroundColor: '#2563eb',
+    padding: 14,
+    borderRadius: 12,
+    alignItems: 'center',
+    marginTop: 12,
+  },
+  btnTestBroadcastText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  // --- Radar Tab Styles ---
+  radarScoreBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    marginTop: 8,
+  },
+  radarScoreCircle: {
+    width: 74,
+    height: 74,
+    borderRadius: 37,
+    borderWidth: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#08101c',
+  },
+  safeBorder: { borderColor: '#10b981' },
+  moderateBorder: { borderColor: '#f59e0b' },
+  unsafeBorder: { borderColor: '#ef4444' },
+  radarScoreValue: {
+    color: '#ffffff',
+    fontSize: 18,
+    fontWeight: '900',
+  },
+  radarScoreLabel: {
+    color: '#94a3b8',
+    fontSize: 8,
+    fontWeight: '800',
+  },
+  radarScoreDetails: {
+    flex: 1,
+  },
+  riskLevelTag: {
+    fontSize: 13,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+  },
+  safeText: { color: '#10b981' },
+  moderateText: { color: '#f59e0b' },
+  unsafeText: { color: '#ef4444' },
+  radarSubText: {
+    color: '#94a3b8',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  modelTag: {
+    color: '#38bdf8',
+    fontSize: 10,
+    fontFamily: Platform.OS === 'android' ? 'monospace' : 'Courier',
+    marginTop: 4,
+  },
+  radarSectionTitle: {
+    color: '#cbd5e1',
+    fontSize: 13,
+    fontWeight: '800',
+    marginTop: 8,
+    marginBottom: 8,
+  },
+  zoneCard: {
+    backgroundColor: '#0d1829',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#1a2e47',
+    marginBottom: 8,
+  },
+  zoneTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  zoneName: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+    flex: 1,
+  },
+  zoneBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 5,
+  },
+  zoneBadgeText: {
+    fontSize: 10,
+    fontWeight: '900',
+    color: '#ffffff',
+  },
+  safeBg: { backgroundColor: '#10b981' },
+  moderateBg: { backgroundColor: '#f59e0b' },
+  unsafeBg: { backgroundColor: '#ef4444' },
+  zoneDistanceText: {
+    color: '#38bdf8',
+    fontSize: 11,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  zoneDesc: {
+    color: '#94a3b8',
+    fontSize: 11,
+    marginTop: 4,
+    lineHeight: 15,
+  },
+  zoneIncidents: {
+    color: '#64748b',
+    fontSize: 10,
+    marginTop: 4,
+    fontFamily: Platform.OS === 'android' ? 'monospace' : 'Courier',
+  },
+  // --- Settings Styles ---
+  profileField: {
+    color: '#cbd5e1',
+    fontSize: 13,
+    marginTop: 6,
+  },
+  btnActionSecondary: {
+    backgroundColor: '#112238',
+    borderWidth: 1,
+    borderColor: '#1e3a5f',
+    padding: 14,
+    borderRadius: 12,
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  btnActionText: {
+    color: '#38bdf8',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  btnLogoutAction: {
+    backgroundColor: 'rgba(239, 68, 68, 0.1)',
+    borderWidth: 1,
+    borderColor: '#ef4444',
+    padding: 14,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  btnLogoutText: {
+    color: '#ef4444',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  // =========================================================================
+  // BOTTOM NAVIGATION BAR (FIXED DOCK COMFORTABLY ELEVATED ABOVE ANDROID SOFT KEYS)
+  // =========================================================================
+  bottomNav: {
+    flexDirection: 'row',
+    backgroundColor: '#0c1626',
+    borderTopWidth: 2,
+    borderTopColor: '#1e3350',
+    paddingTop: 10,
+    elevation: 25,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: -4 },
+    shadowOpacity: 0.5,
+    shadowRadius: 8,
+  },
+  navItem: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 2,
+  },
+  navItemActive: {
+    borderTopWidth: 3,
+    borderTopColor: '#00d2ff',
+  },
+  navIcon: {
+    fontSize: 22,
+  },
+  navText: {
+    color: '#94a3b8',
+    fontSize: 11,
+    fontWeight: '800',
+    marginTop: 3,
+  },
+  navTextActive: {
+    color: '#00d2ff',
+    fontWeight: '900',
+  },
+  // --- Modal Styles ---
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.85)',
+    justifyContent: 'center',
+    padding: 16,
+  },
+  modalScroll: {
+    flexGrow: 1,
+    justifyContent: 'center',
+  },
+  modalBox: {
+    backgroundColor: '#0d1829',
+    borderRadius: 18,
+    padding: 20,
+    borderWidth: 1.5,
+    borderColor: '#1e3a5f',
+  },
+  modalHeaderTitle: {
+    color: '#ffffff',
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  modalHeaderSub: {
+    color: '#94a3b8',
+    fontSize: 11,
+    marginTop: 4,
+    marginBottom: 10,
+    lineHeight: 15,
+  },
+  inputLabel: {
+    color: '#cbd5e1',
+    fontSize: 11,
+    fontWeight: '700',
+    marginTop: 10,
+    marginBottom: 4,
+    textTransform: 'uppercase',
+  },
+  modalInput: {
+    backgroundColor: '#070e19',
+    color: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#1e3350',
+    borderRadius: 8,
+    padding: 10,
+    fontSize: 13,
+  },
+  ipHintText: {
+    color: '#38bdf8',
+    fontSize: 10,
+    marginTop: 4,
+  },
+  modalButtonRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 18,
+  },
+  btnModalCancel: {
+    flex: 1,
+    backgroundColor: '#1b2a40',
+    padding: 12,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  btnModalCancelText: {
+    color: '#94a3b8',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  btnModalSave: {
+    flex: 1,
+    backgroundColor: '#2563eb',
+    padding: 12,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  btnModalSaveText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  // --- Fake Call Screen Styles ---
+  fakeCallScreen: {
+    flex: 1,
+    backgroundColor: '#050a12',
+    justifyContent: 'space-around',
+    alignItems: 'center',
+    paddingVertical: 60,
+  },
+  fakeCallIncoming: {
+    alignItems: 'center',
+    width: '100%',
+  },
+  fakeCallActive: {
+    alignItems: 'center',
+    width: '100%',
+  },
+  fakeCallAvatar: {
+    width: 90,
+    height: 90,
+    borderRadius: 45,
+    backgroundColor: '#1e293b',
+    borderWidth: 2,
+    borderColor: '#38bdf8',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 16,
+  },
+  fakeCallAvatarText: {
+    color: '#38bdf8',
+    fontSize: 36,
+    fontWeight: '800',
+  },
+  fakeCallerName: {
+    color: '#ffffff',
+    fontSize: 26,
+    fontWeight: '800',
+  },
+  fakeCallerNumber: {
+    color: '#94a3b8',
+    fontSize: 14,
+    marginTop: 4,
+  },
+  fakeCallStatus: {
+    color: '#10b981',
+    fontSize: 14,
+    fontWeight: '700',
+    marginTop: 10,
+  },
+  fakeCallTimer: {
+    color: '#10b981',
+    fontSize: 20,
+    fontWeight: '800',
+    marginTop: 10,
+  },
+  fakeCallNotice: {
+    color: '#64748b',
+    fontSize: 12,
+    marginVertical: 20,
+  },
+  fakeCallActionRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    width: '80%',
+    marginTop: 80,
+  },
+  btnDeclineCall: {
+    backgroundColor: '#dc2626',
+    width: 70,
+    height: 70,
+    borderRadius: 35,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  btnAcceptCall: {
+    backgroundColor: '#10b981',
+    width: 70,
+    height: 70,
+    borderRadius: 35,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  btnEndCall: {
+    backgroundColor: '#dc2626',
+    width: 70,
+    height: 70,
+    borderRadius: 35,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 40,
+  },
+  fakeCallActionIcon: {
+    fontSize: 22,
+  },
+  fakeCallActionText: {
+    color: '#ffffff',
+    fontSize: 9,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+  firCard: {
+    backgroundColor: '#0c1d19',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 14,
+    borderWidth: 1.5,
+    borderColor: '#10b981',
+  },
+  firCardHeaderTitle: {
+    color: '#34d399',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  firCountTag: {
+    color: '#052e16',
+    backgroundColor: '#34d399',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 10,
+    fontSize: 10,
+    fontWeight: '900',
+  },
+  firListItem: {
+    backgroundColor: '#071310',
+    borderRadius: 10,
+    padding: 10,
+    marginTop: 8,
+    borderWidth: 1,
+    borderColor: '#065f46',
+  },
+  firListRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 3,
+  },
+  firNumberText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '900',
+  },
+  firViewTag: {
+    color: '#38bdf8',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  firMetaText: {
+    color: '#a7f3d0',
+    fontSize: 11,
+    fontWeight: '600',
+    marginBottom: 2,
+  },
+  firTimeText: {
+    color: '#94a3b8',
+    fontSize: 10,
+  },
+  firDetailBlock: {
+    backgroundColor: '#07101d',
+    borderRadius: 10,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#1e3a5f',
+    marginTop: 10,
+    marginBottom: 10,
+    gap: 5,
+  },
+  firDetailLine: {
+    color: '#e2e8f0',
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  firDetailLabel: {
+    color: '#38bdf8',
+    fontWeight: '800',
+  },
+  firRemarksBox: {
+    backgroundColor: '#0c1d19',
+    borderRadius: 10,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#10b981',
+    marginBottom: 14,
+  },
+  firRemarksTitle: {
+    color: '#34d399',
+    fontSize: 11,
+    fontWeight: '800',
+    marginBottom: 4,
+  },
+  firRemarksBody: {
+    color: '#ecfdf5',
+    fontSize: 12,
+    lineHeight: 17,
+  },
+});

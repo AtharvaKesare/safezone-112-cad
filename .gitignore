@@ -1,0 +1,25 @@
+# Python / Django
+backend/venv/
+backend/staticfiles/
+backend/db.sqlite3
+backend/db.sqlite3-journal
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Node / Frontend / Mobile
+**/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
+safezone-mobile/.expo/
+safezone-mobile/dist/
+safezone-mobile/.env
+
+# General
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db

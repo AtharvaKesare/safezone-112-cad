@@ -1,0 +1,210 @@
+import base64
+import cv2
+import numpy as np
+from django.contrib.auth.models import User
+from rest_framework.test import APITestCase
+from api.models import District, PoliceOfficer, OfficerFaceProfile, SOSAlert, SafetyZone, EmergencyContact
+
+
+def _make_synthetic_face_data_uri(seed_val=1, brightness_shift=0):
+    """
+    Generate a Haar-detectable synthetic shaded face image for self-contained biometric testing
+    without relying on external files or live database fixtures.
+    """
+    c = np.full((240, 240, 3), 50, dtype=np.uint8)
+    base_skin = max(90, min(220, 175 + brightness_shift))
+    cv2.ellipse(c, (120, 125), (65, 85), 0, 0, 360, (base_skin, base_skin, base_skin), -1)
+    # Dark eye band (key Haar feature)
+    eye_band = max(40, min(140, 90 + brightness_shift))
+    cv2.rectangle(c, (72, 92), (168, 118), (eye_band, eye_band, eye_band), -1)
+    # Bright nose bridge & cheeks
+    bridge = min(245, base_skin + 40)
+    cv2.rectangle(c, (111, 88), (129, 145), (bridge, bridge, bridge), -1)
+    cv2.ellipse(c, (88, 136), (14, 10), 0, 0, 360, (min(240, base_skin + 20),) * 3, -1)
+    cv2.ellipse(c, (152, 136), (14, 10), 0, 0, 360, (min(240, base_skin + 20),) * 3, -1)
+    # Eyes
+    cv2.circle(c, (92, 106), 7, (235, 235, 235), -1)
+    cv2.circle(c, (92, 106), 4, (20, 20, 20), -1)
+    cv2.circle(c, (148, 106), 7, (235, 235, 235), -1)
+    cv2.circle(c, (148, 106), 4, (20, 20, 20), -1)
+    # Mouth
+    cv2.rectangle(c, (98, 162), (142, 174), (65, 65, 65), -1)
+    # Distinct facial characteristics for seed 2 (thick dark brow/beard shadow)
+    if seed_val == 2:
+        cv2.rectangle(c, (70, 62), (170, 84), (35, 35, 35), -1)
+        cv2.circle(c, (82, 145), 14, (55, 55, 55), -1)
+        cv2.circle(c, (158, 145), 14, (55, 55, 55), -1)
+        cv2.rectangle(c, (88, 152), (152, 195), (50, 50, 50), -1)
+
+    c = cv2.GaussianBlur(c, (3, 3), 0.7)
+    ok, buf = cv2.imencode('.jpg', c)
+    assert ok
+    b64 = base64.b64encode(buf.tobytes()).decode('ascii')
+    return f"data:image/jpeg;base64,{b64}"
+
+
+class SafeZoneIntegrationTests(APITestCase):
+    def setUp(self):
+        self.pun = District.objects.create(code='PUN', name='Pune & PCMC', center_latitude=18.5204, center_longitude=73.8567)
+        self.nsk = District.objects.create(code='NSK', name='Nashik Police', center_latitude=19.9975, center_longitude=73.7898)
+        self.hq = District.objects.create(code='STATE_HQ', name='State HQ', center_latitude=18.9220, center_longitude=72.8347)
+
+        u1 = User.objects.create_user(username='atharva', password='strong_pun_pwd', first_name='Atharva', last_name='Kesare')
+        self.off_pun = PoliceOfficer.objects.create(user=u1, badge_id='MH-PUN-019', rank='Police Inspector (PI)', station_name='PCMC CAD', district=self.pun, is_state_admin=False)
+
+        u2 = User.objects.create_user(username='sachin', password='strong_nsk_pwd', first_name='Sachin', last_name='Gaikwad')
+        self.off_nsk = PoliceOfficer.objects.create(user=u2, badge_id='MH-NSK-101', rank='Senior Inspector', station_name='Nashik CAD', district=self.nsk, is_state_admin=False)
+
+        u_hq = User.objects.create_user(username='dgp', password='strong_hq_pwd', first_name='Shrikant', last_name='Jadhav')
+        self.off_hq = PoliceOfficer.objects.create(user=u_hq, badge_id='MH-STATE-HQ', rank='Director General of Police (DGP)', station_name='State HQ', district=self.hq, is_state_admin=True)
+
+        SafetyZone.objects.create(district=self.pun, area_name='Safe Campus', latitude=18.6186, longitude=73.7481, safety_level='SAFE', incident_count=0)
+        SafetyZone.objects.create(district=self.nsk, area_name='Risky Alley', latitude=19.9980, longitude=73.7900, safety_level='UNSAFE', incident_count=8)
+
+    def _login_badge(self, badge_id, password):
+        res = self.client.post('/api/auth/police-login/', {'badge_id': badge_id, 'password': password}, format='json')
+        self.assertEqual(res.status_code, 200)
+        return res.json()['token']
+
+    def test_badge_login_blocks_backdoors_and_substrings(self):
+        # Backdoor universal passwords must fail
+        for pwd in ['1234', 'police123', 'admin123']:
+            r = self.client.post('/api/auth/police-login/', {'badge_id': 'MH-PUN-019', 'password': pwd}, format='json')
+            self.assertEqual(r.status_code, 401)
+
+        # Single character substring lookup must fail even with real password
+        r_sub = self.client.post('/api/auth/police-login/', {'badge_id': 'a', 'password': 'strong_pun_pwd'}, format='json')
+        self.assertEqual(r_sub.status_code, 401)
+
+        # Exact name + real password succeeds and returns signed token
+        r_ok = self.client.post('/api/auth/police-login/', {'badge_id': 'Atharva Kesare', 'password': 'strong_pun_pwd'}, format='json')
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertIn('token', r_ok.json())
+
+    def test_multi_tenant_server_enforced_district_isolation(self):
+        # Citizen triggers alerts in PUN and NSK
+        r1 = self.client.post('/api/sos/', {
+            'user_name': 'Sneha', 'phone_number': '+91 99237 86789',
+            'latitude': 18.6186, 'longitude': 73.7481, 'trigger_method': 'Shake',
+        }, format='json')
+        self.assertEqual(r1.status_code, 201)
+        pun_alert_id = r1.json()['id']
+
+        r2 = self.client.post('/api/sos/', {
+            'user_name': 'Anjali', 'phone_number': '+91 94222 11001',
+            'latitude': 19.9980, 'longitude': 73.7900, 'trigger_method': 'SOS',
+        }, format='json')
+        self.assertEqual(r2.status_code, 201)
+        nsk_alert_id = r2.json()['id']
+
+        # Anonymous request without phone_number rejected
+        r_anon = self.client.get('/api/sos/')
+        self.assertEqual(r_anon.status_code, 401)
+
+        # Unauthenticated PATCH status rejected
+        r_unauth_patch = self.client.patch(f'/api/sos/{pun_alert_id}/update_status/', {'status': 'RESOLVED'}, format='json')
+        self.assertEqual(r_unauth_patch.status_code, 401)
+
+        # Pune officer querying ?district=NSK still ONLY gets PUN alerts!
+        pun_token = self._login_badge('MH-PUN-019', 'strong_pun_pwd')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {pun_token}')
+        r_list = self.client.get('/api/sos/?district=NSK')
+        self.assertEqual(r_list.status_code, 200)
+        ids = [a['id'] for a in r_list.json()]
+        self.assertEqual(ids, [pun_alert_id])
+
+        # Pune officer cannot modify Nashik alert
+        r_cross = self.client.patch(f'/api/sos/{nsk_alert_id}/update_status/', {'status': 'RESOLVED'}, format='json')
+        self.assertEqual(r_cross.status_code, 403)
+
+        # Pune officer updates Pune alert; accountability derived strictly from token
+        r_upd = self.client.patch(f'/api/sos/{pun_alert_id}/update_status/', {
+            'status': 'CONFIRMED_DISPATCH', 'action_type': 'PATROL_DISPATCHED',
+            'officer_badge': 'SPOOFED-BADGE', 'officer_name': 'Fake',
+        }, format='json')
+        self.assertEqual(r_upd.status_code, 200)
+        self.assertEqual(r_upd.json()['officer_badge'], 'MH-PUN-019')
+        self.assertEqual(r_upd.json()['officer_name'], 'Atharva Kesare')
+
+        # State HQ admin sees both
+        hq_token = self._login_badge('MH-STATE-HQ', 'strong_hq_pwd')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {hq_token}')
+        r_hq = self.client.get('/api/sos/')
+        self.assertEqual(len(r_hq.json()), 2)
+
+    def test_citizen_safe_beacon_clearance(self):
+        r = self.client.post('/api/sos/', {
+            'user_name': 'Sneha', 'phone_number': '+91 99237 86789',
+            'latitude': 18.6186, 'longitude': 73.7481,
+        }, format='json')
+        aid = r.json()['id']
+
+        # Wrong citizen phone rejected
+        r_bad = self.client.post(f'/api/sos/{aid}/citizen_safe/', {'phone_number': '+91 11111 11111'}, format='json')
+        self.assertEqual(r_bad.status_code, 403)
+
+        # Matching citizen phone clears alert & writes audit log
+        r_ok = self.client.post(f'/api/sos/{aid}/citizen_safe/', {'phone_number': '9923786789'}, format='json')
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertEqual(SOSAlert.objects.get(id=aid).status, 'RESOLVED')
+
+    def test_spatial_ml_risk_distinguishes_safe_vs_unsafe_context(self):
+        r_safe = self.client.post('/api/predict-risk/', {'latitude': 18.6186, 'longitude': 73.7481, 'hour': 14}, format='json')
+        self.assertEqual(r_safe.status_code, 200)
+        self.assertEqual(r_safe.json()['prediction']['safety_level'], 'SAFE')
+
+        r_unsafe = self.client.post('/api/predict-risk/', {'latitude': 19.9980, 'longitude': 73.7900, 'hour': 1}, format='json')
+        self.assertEqual(r_unsafe.status_code, 200)
+        self.assertEqual(r_unsafe.json()['prediction']['safety_level'], 'UNSAFE')
+        self.assertGreater(r_unsafe.json()['parameters']['incident_count'], r_safe.json()['parameters']['incident_count'])
+
+    def test_zero_trust_biometrics_enrollment_and_anti_spoofing(self):
+        # Passwordless badge bypass must fail
+        r_bypass = self.client.post('/api/auth/biometric-login/', {'badge_id': 'MH-STATE-HQ'}, format='json')
+        self.assertEqual(r_bypass.status_code, 400)
+
+        face_1 = _make_synthetic_face_data_uri(seed_val=1, brightness_shift=0)
+        face_1_var = _make_synthetic_face_data_uri(seed_val=1, brightness_shift=8)
+        face_stranger = _make_synthetic_face_data_uri(seed_val=2, brightness_shift=0)
+
+        # Attempting to hijack existing DGP badge with wrong passcode returns 403
+        r_hijack = self.client.post('/api/biometric/enroll/', {
+            'badge_id': 'MH-STATE-HQ', 'full_name': 'Attacker', 'rank': 'DGP',
+            'district_code': 'STATE_HQ', 'photo_url': face_1, 'passcode': 'wrongpass',
+        }, format='json')
+        self.assertEqual(r_hijack.status_code, 403)
+
+        # Enroll new PUN officer even if client sneaks is_senior_officer=True -> server forces False for PI!
+        r_enroll = self.client.post('/api/biometric/enroll/', {
+            'badge_id': 'MH-PUN-399', 'full_name': 'Demo Officer',
+            'rank': 'Police Inspector (PI)', 'district_code': 'PUN',
+            'photo_url': face_1, 'passcode': 'sec9999', 'is_senior_officer': True,
+        }, format='json')
+        self.assertEqual(r_enroll.status_code, 201)
+        self.assertFalse(r_enroll.json()['profile']['is_senior_officer'])
+
+        # Frozen identical burst (spoof static replay) rejected
+        r_static = self.client.post('/api/auth/biometric-login/', {'frames': [face_1, face_1]}, format='json')
+        self.assertEqual(r_static.status_code, 401)
+
+        # Live burst with natural frame variation matches enrolled officer & issues token
+        r_live = self.client.post('/api/auth/biometric-login/', {'frames': [face_1, face_1_var]}, format='json')
+        self.assertEqual(r_live.status_code, 200)
+        self.assertEqual(r_live.json()['officer']['badge_id'], 'MH-PUN-399')
+        self.assertIn('token', r_live.json())
+
+        # Distinct stranger face is strictly rejected with 401
+        face_stranger_var = _make_synthetic_face_data_uri(seed_val=2, brightness_shift=7)
+        r_stranger = self.client.post('/api/auth/biometric-login/', {'frames': [face_stranger, face_stranger_var]}, format='json')
+        self.assertEqual(r_stranger.status_code, 401)
+
+    def test_emergency_contacts_deduplication(self):
+        r1 = self.client.post('/api/contacts/', {
+            'citizen_phone': '+91 99237 86789', 'name': 'Papa', 'phone_number': '+91 98220 11111', 'relationship': 'Father',
+        }, format='json')
+        self.assertEqual(r1.status_code, 201)
+        r2 = self.client.post('/api/contacts/', {
+            'citizen_phone': '9923786789', 'name': 'Papa', 'phone_number': '9822011111', 'relationship': 'Father',
+        }, format='json')
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(EmergencyContact.objects.count(), 1)
