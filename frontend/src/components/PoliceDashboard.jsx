@@ -143,6 +143,7 @@ export default function PoliceDashboard({ officerData, onLogout }) {
   const [actionError, setActionError] = useState(null);
   const [claimingCase, setClaimingCase] = useState(false);
   const [togglingStrobe, setTogglingStrobe] = useState(false);
+  const [showAuditModal, setShowAuditModal] = useState(false);
   const [navEvent, setNavEvent] = useState(null);
   const strobeAudioCtxRef = useRef(null);
 
@@ -517,9 +518,19 @@ export default function PoliceDashboard({ officerData, onLogout }) {
     }
   };
 
+  useEffect(() => {
+    if (!showAuditModal) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setShowAuditModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showAuditModal]);
+
   const handleDistrictDropdownChange = (dist) => {
     setSelectedDistrict(dist);
     setSelectedAlert(null);
+    setShowAuditModal(false);
     setAiRiskPrediction(null);
     setAiRiskParams(null);
     userInspectedAlertIdRef.current = null;
@@ -716,7 +727,7 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                     </span>
                   </div>
                   <span className="dossier-subtitle">
-                    Jurisdiction: <strong>{selectedAlert.district_name || selectedAlert.district_code}</strong> | Citizen Phone: <strong>{selectedAlert.phone_number}</strong> | Reported: <strong>{formatDateTime(selectedAlert.created_at)}</strong> | Trigger: {selectedAlert.trigger_method}
+                    Jurisdiction: <strong>{selectedAlert.district_name || selectedAlert.district_code}</strong> | Citizen Phone: <strong>{selectedAlert.phone_number}</strong> | Reported: <strong>{formatDateTime(selectedAlert.created_at)}</strong> | Trigger: {selectedAlert.trigger_method} | Accountable: <strong>{selectedAlert.officer_name || 'Unclaimed'}</strong>{selectedAlert.officer_badge ? ` (${selectedAlert.officer_badge})` : ''}
                   </span>
                 </div>
                 <div className="header-actions-group">
@@ -869,6 +880,18 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                       onChange={(e) => setOfficerNotes(e.target.value)}
                     />
                     <button
+                      type="button"
+                      className={`btn-audit-log-icon ${showAuditModal ? 'active' : ''}`}
+                      onClick={() => setShowAuditModal(true)}
+                      title={`Legal Audit Trail & Officer Responsibility Log (${selectedAlert.audit_logs?.length || 0} events) • Accountable: ${selectedAlert.officer_name || 'Unclaimed'}${selectedAlert.officer_badge ? ` (${selectedAlert.officer_badge})` : ''}`}
+                      aria-label="Open Legal Audit Trail & Officer Responsibility Log"
+                    >
+                      <History size={16} />
+                      {(selectedAlert.audit_logs?.length || 0) > 0 && (
+                        <span className="audit-count-badge">{selectedAlert.audit_logs.length}</span>
+                      )}
+                    </button>
+                    <button
                       className="btn-protocol dispatch"
                       disabled={isLockedByOther}
                       onClick={handleOpenDispatchModal}
@@ -899,29 +922,6 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                     >
                       <CheckCircle size={15} /> RESOLVE &amp; CLOSE
                     </button>
-                  </div>
-
-                  <div className="accountability-box">
-                    <div className="accountability-header">
-                      <History size={14} /> <strong>LEGAL AUDIT TRAIL & OFFICER RESPONSIBILITY LOG:</strong>
-                      <span className="officer-in-charge">
-                        Accountable: <strong>{selectedAlert.officer_name || 'Unclaimed'}</strong> ({selectedAlert.officer_badge || officer.badge_id})
-                      </span>
-                    </div>
-                    <div className="audit-timeline">
-                      {selectedAlert.audit_logs && selectedAlert.audit_logs.length > 0 ? (
-                        selectedAlert.audit_logs.map(log => (
-                          <div key={log.id} className="audit-entry">
-                            <span className="audit-time">{formatDateTime(log.timestamp)}</span>
-                            <span className="audit-officer">[{log.officer_badge} - {log.officer_name}]:</span>
-                            <span className="audit-action">{log.action_type}</span>
-                            <span className="audit-notes">- {log.remarks}</span>
-                          </div>
-                        ))
-                      ) : (
-                        <div className="audit-entry empty">No official actions recorded yet. Ingested from mobile beacon.</div>
-                      )}
-                    </div>
                   </div>
                 </>
               )}
@@ -1254,6 +1254,67 @@ export default function PoliceDashboard({ officerData, onLogout }) {
               </button>
               <button className="btn-done" onClick={() => setShowDispatchModal(false)}>
                 Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showAuditModal && selectedAlert && (
+        <div
+          className="call-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowAuditModal(false);
+          }}
+        >
+          <div className="audit-modal-box">
+            <div className="fir-modal-header">
+              <div className="fir-header-left">
+                <History size={22} color="#38bdf8" />
+                <div>
+                  <h3>LEGAL AUDIT TRAIL &amp; OFFICER RESPONSIBILITY LOG</h3>
+                  <span>Incident Dossier #{selectedAlert.id} • {selectedAlert.user_name} ({selectedAlert.phone_number})</span>
+                </div>
+              </div>
+              <button className="btn-close-modal" onClick={() => setShowAuditModal(false)} aria-label="Close Audit Log">
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="audit-modal-meta-bar">
+              <span>
+                Accountable Officer:{' '}
+                <strong>{selectedAlert.officer_name || 'Unclaimed'}</strong>
+                {selectedAlert.officer_badge ? ` (${selectedAlert.officer_badge})` : ''}
+              </span>
+              <span className="audit-meta-count">
+                {selectedAlert.audit_logs?.length || 0} logged event{(selectedAlert.audit_logs?.length || 0) === 1 ? '' : 's'} • Latest first
+              </span>
+            </div>
+
+            <div className="audit-modal-list">
+              {selectedAlert.audit_logs && selectedAlert.audit_logs.length > 0 ? (
+                [...selectedAlert.audit_logs].reverse().map(log => (
+                  <div key={log.id} className="audit-modal-entry">
+                    <div className="audit-modal-entry-top">
+                      <span className="audit-time">{formatDateTime(log.timestamp)}</span>
+                      <span className="audit-action-pill">{log.action_type}</span>
+                    </div>
+                    <div className="audit-modal-entry-body">
+                      <span className="audit-officer">[{log.officer_badge} - {log.officer_name}]</span>{' '}
+                      <span className="audit-notes">{log.remarks}</span>
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="audit-entry empty">
+                  No official actions recorded yet. Ingested from mobile beacon.
+                </div>
+              )}
+            </div>
+
+            <div className="fir-modal-actions">
+              <button className="btn-done" onClick={() => setShowAuditModal(false)}>
+                Close Log
               </button>
             </div>
           </div>
