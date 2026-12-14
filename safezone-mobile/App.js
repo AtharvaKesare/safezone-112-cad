@@ -79,9 +79,17 @@ function SurakshaApp() {
   // Citizen Profile & Network
   const [userName, setUserName] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
+  const [userCity, setUserCity] = useState('');
   const [serverIp, setServerIp] = useState(DEFAULT_SERVER_IP);
   const [isProfileSet, setIsProfileSet] = useState(false);
+  const [profileChecked, setProfileChecked] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
+  const [showServerAdvanced, setShowServerAdvanced] = useState(false);
+
+  // Optional 1st Guardian during first-time account creation
+  const [setupGuardianName, setSetupGuardianName] = useState('');
+  const [setupGuardianPhone, setSetupGuardianPhone] = useState('');
+  const [setupGuardianRelation, setSetupGuardianRelation] = useState('Parent');
 
   // 5 Emergency Guardians / Contacts
   const [guardians, setGuardians] = useState([]);
@@ -123,6 +131,7 @@ function SurakshaApp() {
   // =========================================================================
   const userNameRef = useRef('');
   const phoneNumberRef = useRef('');
+  const userCityRef = useRef('');
   const locationRef = useRef(null);
   const addressTextRef = useRef('');
   const serverIpRef = useRef(DEFAULT_SERVER_IP);
@@ -136,6 +145,7 @@ function SurakshaApp() {
   // Keep refs synchronized on every render
   userNameRef.current = userName;
   phoneNumberRef.current = phoneNumber;
+  userCityRef.current = userCity;
   locationRef.current = location;
   addressTextRef.current = addressText;
   serverIpRef.current = serverIp;
@@ -362,6 +372,7 @@ function SurakshaApp() {
     try {
       const storedName = await AsyncStorage.getItem('@user_name');
       const storedPhone = await AsyncStorage.getItem('@user_phone');
+      const storedCity = await AsyncStorage.getItem('@user_city');
       const storedIp = await AsyncStorage.getItem('@server_ip');
 
       // Preserve cloud HTTPS URLs, custom hostnames, or active local LAN IPs
@@ -375,6 +386,11 @@ function SurakshaApp() {
         await AsyncStorage.setItem('@server_ip', DEFAULT_SERVER_IP);
       }
 
+      if (storedCity) {
+        setUserCity(storedCity);
+        userCityRef.current = storedCity;
+      }
+
       if (storedName && storedPhone) {
         setUserName(storedName);
         setPhoneNumber(storedPhone);
@@ -382,48 +398,84 @@ function SurakshaApp() {
         phoneNumberRef.current = storedPhone;
         setIsProfileSet(true);
       } else {
-        // Set default profile for review demo
-        const defaultName = 'Sneha Gavandi';
-        const defaultPhone = '+91 99237 86789';
-        setUserName(defaultName);
-        setPhoneNumber(defaultPhone);
-        userNameRef.current = defaultName;
-        phoneNumberRef.current = defaultPhone;
-        setIsProfileSet(true);
-        await AsyncStorage.setItem('@user_name', defaultName);
-        await AsyncStorage.setItem('@user_phone', defaultPhone);
+        // First-time user: require real account registration (no demo auto-login)
+        setIsProfileSet(false);
+        setShowEditModal(true);
       }
     } catch (e) {
       console.log('Error loading settings', e);
+      setIsProfileSet(false);
+      setShowEditModal(true);
+    } finally {
+      setProfileChecked(true);
     }
   };
 
-  const saveSettings = async (name, phone, ip) => {
-    if (!name.trim() || !phone.trim()) {
-      Alert.alert('Required Fields', 'Please enter your name and emergency mobile number.');
+  const saveSettings = async (name, phone, ip, city = '') => {
+    const cleanName = (name || '').trim();
+    const cleanPhone = (phone || '').trim();
+    const cleanCity = (city || '').trim();
+    const phoneDigits = cleanPhone.replace(/[^0-9]/g, '');
+
+    if (!cleanName || cleanName.length < 2) {
+      Alert.alert('Full Name Required', 'Please enter your full name to register your safety profile.');
       return;
     }
-    const cleanIp = ip.trim() || DEFAULT_SERVER_IP;
-    await AsyncStorage.setItem('@user_name', name.trim());
-    await AsyncStorage.setItem('@user_phone', phone.trim());
+    if (phoneDigits.length < 10) {
+      Alert.alert('Valid Mobile Number Required', 'Please enter a valid 10-digit mobile number.');
+      return;
+    }
+
+    const wasNewUser = !isProfileSet;
+    const cleanIp = (ip || '').trim() || DEFAULT_SERVER_IP;
+    await AsyncStorage.setItem('@user_name', cleanName);
+    await AsyncStorage.setItem('@user_phone', cleanPhone);
+    await AsyncStorage.setItem('@user_city', cleanCity);
     await AsyncStorage.setItem('@server_ip', cleanIp);
 
-    setUserName(name.trim());
-    setPhoneNumber(phone.trim());
+    setUserName(cleanName);
+    setPhoneNumber(cleanPhone);
+    setUserCity(cleanCity);
     setServerIp(cleanIp);
-    userNameRef.current = name.trim();
-    phoneNumberRef.current = phone.trim();
+    userNameRef.current = cleanName;
+    phoneNumberRef.current = cleanPhone;
+    userCityRef.current = cleanCity;
     serverIpRef.current = cleanIp;
+
+    // Optionally add 1st emergency guardian entered during registration
+    if (wasNewUser && setupGuardianName.trim() && setupGuardianPhone.trim()) {
+      const firstGuardian = {
+        id: Date.now().toString(),
+        name: setupGuardianName.trim(),
+        phone: setupGuardianPhone.trim(),
+        relation: setupGuardianRelation.trim() || 'Parent',
+      };
+      const backendId = await syncGuardianToBackend(firstGuardian);
+      if (backendId) firstGuardian.backendId = backendId;
+      const nextGuardians = [firstGuardian];
+      setGuardians(nextGuardians);
+      await AsyncStorage.setItem('@emergency_contacts', JSON.stringify(nextGuardians));
+      setSetupGuardianName('');
+      setSetupGuardianPhone('');
+      setSetupGuardianRelation('Parent');
+    }
 
     setIsProfileSet(true);
     setShowEditModal(false);
+    setShowServerAdvanced(false);
     checkGatewayHealth(cleanIp);
-    Alert.alert('Settings Saved', `Citizen: ${name.trim()}\nGateway: ${formatGatewayLabel(cleanIp)}`);
+    Alert.alert(
+      wasNewUser ? 'Welcome to SafeZone!' : 'Profile Updated',
+      wasNewUser
+        ? `Your citizen account is active.\n\nName: ${cleanName}\nMobile: ${cleanPhone}${cleanCity ? `\nCity: ${cleanCity}` : ''}\n\nYou can now press SOS or shake your phone 3 times in an emergency.`
+        : `Name: ${cleanName}\nMobile: ${cleanPhone}\nGateway: ${formatGatewayLabel(cleanIp)}`
+    );
   };
 
   const syncGuardianToBackend = async (guardian) => {
     const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
-    const cPhone = phoneNumberRef.current || '+91 99237 86789';
+    const cPhone = phoneNumberRef.current;
+    if (!cPhone) return null;
     try {
       const res = await fetch(`${buildApiBase(activeIp)}/contacts/`, {
         method: 'POST',
@@ -447,21 +499,14 @@ function SurakshaApp() {
   const loadGuardians = async () => {
     try {
       const stored = await AsyncStorage.getItem('@emergency_contacts');
-      let list;
-      if (stored) {
-        list = JSON.parse(stored);
-      } else {
-        list = [
-          { id: '1', name: 'Papa', phone: '+91 98220 11111', relation: 'Father' },
-          { id: '2', name: 'Mummy', phone: '+91 98220 22222', relation: 'Mother' },
-          { id: '3', name: 'Rohan (Roommate)', phone: '+91 98220 33333', relation: 'Hostel Friend' },
-        ];
-        await AsyncStorage.setItem('@emergency_contacts', JSON.stringify(list));
+      if (!stored) {
+        setGuardians([]);
+        return;
       }
+      const list = JSON.parse(stored);
       setGuardians(list);
-      // Best-effort sync defaults to backend EmergencyContact table
       for (const g of list) {
-        if (!g.backendId) {
+        if (!g.backendId && phoneNumberRef.current) {
           const bid = await syncGuardianToBackend(g);
           if (bid) g.backendId = bid;
         }
@@ -518,23 +563,39 @@ function SurakshaApp() {
   const handleLogout = () => {
     Alert.alert(
       'Switch Citizen Account',
-      'Do you want to switch or log out of this citizen account? You can enter a new citizen profile.',
+      'Sign out of this profile so a new citizen can register on this phone?',
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Switch Account',
           style: 'destructive',
           onPress: async () => {
-            await AsyncStorage.removeItem('@user_name');
-            await AsyncStorage.removeItem('@user_phone');
+            await AsyncStorage.multiRemove([
+              '@user_name',
+              '@user_phone',
+              '@user_city',
+              '@emergency_contacts',
+              '@seen_fir_keys',
+            ]);
             setUserName('');
             setPhoneNumber('');
+            setUserCity('');
+            setGuardians([]);
+            setFirRecords([]);
+            setSelectedFir(null);
+            seenFirKeysRef.current = new Set();
             userNameRef.current = '';
             phoneNumberRef.current = '';
+            userCityRef.current = '';
             setIsProfileSet(false);
             setSosStatus('IDLE');
+            sosStatusRef.current = 'IDLE';
             setLastAlertId(null);
+            setLastAlertCreatedAt(null);
             lastAlertIdRef.current = null;
+            setPoliceStatusBadge(null);
+            lastPoliceStatusRef.current = 'IDLE';
+            setShowServerAdvanced(false);
             setShowEditModal(true);
           }
         }
@@ -693,8 +754,15 @@ function SurakshaApp() {
     let currentIp = serverIpRef.current || DEFAULT_SERVER_IP;
 
     if (!currentName || !currentPhone) {
-      currentName = (await AsyncStorage.getItem('@user_name')) || 'Sneha Gavandi';
-      currentPhone = (await AsyncStorage.getItem('@user_phone')) || '+91 99237 86789';
+      currentName = (await AsyncStorage.getItem('@user_name')) || '';
+      currentPhone = (await AsyncStorage.getItem('@user_phone')) || '';
+    }
+    if (!currentName || !currentPhone) {
+      setSosStatus('IDLE');
+      sosStatusRef.current = 'IDLE';
+      setShowEditModal(true);
+      Alert.alert('Register First', 'Please create your citizen safety profile before sending an SOS alert.');
+      return;
     }
 
     // 2. Resolve Exact Live Coordinates
@@ -725,7 +793,7 @@ function SurakshaApp() {
     }
 
     const mapsUrl = `https://maps.google.com/?q=${currentLat.toFixed(5)},${currentLng.toFixed(5)}`;
-    const currentAddress = addressTextRef.current || 'Tathawade, Pimpri-Chinchwad, Pune';
+    const currentAddress = addressTextRef.current || userCityRef.current || 'Live GPS Location';
     const sosMessage = `🚨 EMERGENCY SOS ALERT from ${currentName}!\nI am in danger and need urgent help.\n📍 Live Location: ${currentAddress}\n🗺️ Google Maps: ${mapsUrl}\nPolice 112 CAD has been dispatched.`;
 
     // 3. Transmit to Police CAD Gateway with automatic LAN fallback
@@ -839,7 +907,7 @@ function SurakshaApp() {
     const currentLat = locationRef.current ? locationRef.current.latitude : 18.61863;
     const currentLng = locationRef.current ? locationRef.current.longitude : 73.74808;
     const mapsUrl = `https://maps.google.com/?q=${currentLat.toFixed(5)},${currentLng.toFixed(5)}`;
-    const testMsg = `⚠️ [TEST ALERT] Suraksha 24/7 Safety Check from ${userName || 'Sneha Gavandi'}.\nLive GPS: ${mapsUrl}\nLocality: ${addressText}.\nThis is a verification test.`;
+    const testMsg = `⚠️ [TEST ALERT] Suraksha 24/7 Safety Check from ${userName || 'SafeZone Citizen'}.\nLive GPS: ${mapsUrl}\nLocality: ${addressText}.\nThis is a verification test.`;
 
     const phones = guardians.map(g => g.phone).join(',');
     const smsSep = Platform.OS === 'ios' ? '&' : '?';
@@ -905,8 +973,8 @@ function SurakshaApp() {
           <Text style={styles.subTitle}>Women & Citizen Emergency Network</Text>
         </View>
         <View style={styles.userBadge}>
-          <Text style={styles.badgeName}>{userName || 'Sneha Gavandi'}</Text>
-          <Text style={styles.badgeStatus}>🟢 Shield Active</Text>
+          <Text style={styles.badgeName}>{userName || 'Register Profile'}</Text>
+          <Text style={styles.badgeStatus}>{isProfileSet ? '🟢 Shield Active' : '🟡 Setup Pending'}</Text>
         </View>
       </View>
 
@@ -1079,24 +1147,33 @@ function SurakshaApp() {
               )}
             </View>
 
-            {guardians.map((g, idx) => (
-              <View key={g.id || idx} style={styles.guardianCard}>
-                <View style={styles.guardianAvatar}>
-                  <Text style={styles.guardianAvatarText}>{g.name.charAt(0).toUpperCase()}</Text>
-                </View>
-                <View style={styles.guardianInfo}>
-                  <Text style={styles.guardianName}>{g.name}</Text>
-                  <Text style={styles.guardianPhone}>{g.phone}</Text>
-                  <Text style={styles.guardianRelation}>Relationship: {g.relation}</Text>
-                </View>
-                <TouchableOpacity 
-                  style={styles.btnRemoveGuardian}
-                  onPress={() => removeGuardian(g.id)}
-                >
-                  <Text style={styles.btnRemoveText}>✕</Text>
-                </TouchableOpacity>
+            {guardians.length === 0 ? (
+              <View style={styles.emptyGuardianCard}>
+                <Text style={styles.emptyGuardianTitle}>No Emergency Guardians Yet</Text>
+                <Text style={styles.emptyGuardianText}>
+                  Tap &ldquo;➕ Add&rdquo; above to save up to 5 trusted family members or friends who will receive your live GPS link during an SOS.
+                </Text>
               </View>
-            ))}
+            ) : (
+              guardians.map((g, idx) => (
+                <View key={g.id || idx} style={styles.guardianCard}>
+                  <View style={styles.guardianAvatar}>
+                    <Text style={styles.guardianAvatarText}>{g.name.charAt(0).toUpperCase()}</Text>
+                  </View>
+                  <View style={styles.guardianInfo}>
+                    <Text style={styles.guardianName}>{g.name}</Text>
+                    <Text style={styles.guardianPhone}>{g.phone}</Text>
+                    <Text style={styles.guardianRelation}>Relationship: {g.relation}</Text>
+                  </View>
+                  <TouchableOpacity 
+                    style={styles.btnRemoveGuardian}
+                    onPress={() => removeGuardian(g.id)}
+                  >
+                    <Text style={styles.btnRemoveText}>✕</Text>
+                  </TouchableOpacity>
+                </View>
+              ))
+            )}
 
             {/* One-Tap Test Broadcast to all 5 Guardians */}
             <TouchableOpacity 
@@ -1166,9 +1243,9 @@ function SurakshaApp() {
           <ScrollView style={styles.scrollArea} contentContainerStyle={styles.tabContent} showsVerticalScrollIndicator={false}>
             <View style={styles.card}>
               <Text style={styles.cardHeaderTitle}>Citizen Profile</Text>
-              <Text style={styles.profileField}>Name: <Text style={styles.boldText}>{userName || 'Sneha Gavandi'}</Text></Text>
-              <Text style={styles.profileField}>Phone: <Text style={styles.boldText}>{phoneNumber || '+91 99237 86789'}</Text></Text>
-              <Text style={styles.profileField}>Hostel / City: <Text style={styles.boldText}>Tathawade, Pimpri-Chinchwad, Pune</Text></Text>
+              <Text style={styles.profileField}>Name: <Text style={styles.boldText}>{userName || 'Not Registered'}</Text></Text>
+              <Text style={styles.profileField}>Phone: <Text style={styles.boldText}>{phoneNumber || 'Not Registered'}</Text></Text>
+              <Text style={styles.profileField}>City / Area: <Text style={styles.boldText}>{userCity || 'Auto-detected via GPS'}</Text></Text>
             </View>
 
             <View style={styles.card}>
@@ -1290,44 +1367,110 @@ function SurakshaApp() {
         </View>
       </Modal>
 
-      {/* ==================== MODAL: PROFILE & IP SETTINGS ==================== */}
-      <Modal visible={showEditModal} animationType="fade" transparent={true}>
+      {/* ==================== MODAL: FIRST-TIME REGISTRATION & PROFILE SETTINGS ==================== */}
+      <Modal visible={profileChecked && showEditModal} animationType="fade" transparent={true}>
         <View style={styles.modalOverlay}>
-          <ScrollView contentContainerStyle={styles.modalScroll}>
+          <ScrollView contentContainerStyle={styles.modalScroll} keyboardShouldPersistTaps="handled">
             <View style={styles.modalBox}>
-              <Text style={styles.modalHeaderTitle}>Citizen Setup & Gateway</Text>
-              <Text style={styles.modalHeaderSub}>Registered profile dispatched to Police CAD desk during emergency.</Text>
+              <Text style={styles.modalHeaderTitle}>
+                {isProfileSet ? 'Edit Citizen Profile' : '🛡️ Create Your SafeZone Account'}
+              </Text>
+              <Text style={styles.modalHeaderSub}>
+                {isProfileSet
+                  ? 'Update your emergency profile or Police CAD server gateway.'
+                  : 'Register your own details so SOS alerts, live GPS, and Police FIR copies go straight to you.'}
+              </Text>
 
-              <Text style={styles.inputLabel}>Your Full Name</Text>
+              <Text style={styles.inputLabel}>Your Full Name *</Text>
               <TextInput 
                 style={styles.modalInput}
-                placeholder="Sneha Gavandi"
+                placeholder="e.g. Rohan Patil"
                 placeholderTextColor="#64748b"
                 value={userName}
                 onChangeText={setUserName}
               />
 
-              <Text style={styles.inputLabel}>Emergency Mobile Number</Text>
+              <Text style={styles.inputLabel}>Mobile Number *</Text>
               <TextInput 
                 style={styles.modalInput}
-                placeholder="+91 99237 86789"
+                placeholder="e.g. +91 98765 43210"
                 placeholderTextColor="#64748b"
                 keyboardType="phone-pad"
                 value={phoneNumber}
                 onChangeText={setPhoneNumber}
               />
 
-              <Text style={styles.inputLabel}>Police Server IP or Cloud HTTPS URL</Text>
+              <Text style={styles.inputLabel}>City / Area (Optional)</Text>
               <TextInput 
                 style={styles.modalInput}
-                placeholder="e.g. https://safezone-api.onrender.com or 10.11.202.85"
+                placeholder="e.g. Karjat / Nashik / Pune"
                 placeholderTextColor="#64748b"
-                autoCapitalize="none"
-                autoCorrect={false}
-                value={serverIp}
-                onChangeText={setServerIp}
+                value={userCity}
+                onChangeText={setUserCity}
               />
-              <Text style={styles.ipHintText}>Default Gateway: {DEFAULT_SERVER_IP}</Text>
+
+              {!isProfileSet && (
+                <>
+                  <View style={styles.onboardingDivider} />
+                  <Text style={styles.onboardingSectionTitle}>1st Emergency Guardian (Optional)</Text>
+                  <Text style={styles.ipHintText}>
+                    You can also add up to 5 guardians later in the Guardians tab.
+                  </Text>
+
+                  <Text style={styles.inputLabel}>Guardian Name</Text>
+                  <TextInput
+                    style={styles.modalInput}
+                    placeholder="e.g. Mom / Dad / Friend"
+                    placeholderTextColor="#64748b"
+                    value={setupGuardianName}
+                    onChangeText={setSetupGuardianName}
+                  />
+
+                  <Text style={styles.inputLabel}>Guardian Mobile Number</Text>
+                  <TextInput
+                    style={styles.modalInput}
+                    placeholder="e.g. +91 98220 11111"
+                    placeholderTextColor="#64748b"
+                    keyboardType="phone-pad"
+                    value={setupGuardianPhone}
+                    onChangeText={setSetupGuardianPhone}
+                  />
+
+                  <Text style={styles.inputLabel}>Relationship</Text>
+                  <TextInput
+                    style={styles.modalInput}
+                    placeholder="e.g. Parent / Sibling / Friend"
+                    placeholderTextColor="#64748b"
+                    value={setupGuardianRelation}
+                    onChangeText={setSetupGuardianRelation}
+                  />
+                </>
+              )}
+
+              <TouchableOpacity
+                style={styles.advancedToggleBtn}
+                onPress={() => setShowServerAdvanced(prev => !prev)}
+              >
+                <Text style={styles.advancedToggleText}>
+                  {showServerAdvanced ? '▼ Hide Advanced Server Setting' : '▶ Advanced: Server Gateway'} ({formatGatewayLabel(serverIp).replace(/^https?:\/\//, '')})
+                </Text>
+              </TouchableOpacity>
+
+              {showServerAdvanced && (
+                <>
+                  <Text style={styles.inputLabel}>Police Server IP or Cloud HTTPS URL</Text>
+                  <TextInput 
+                    style={styles.modalInput}
+                    placeholder="e.g. https://safezone-112-cad.onrender.com or 10.11.202.85"
+                    placeholderTextColor="#64748b"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    value={serverIp}
+                    onChangeText={setServerIp}
+                  />
+                  <Text style={styles.ipHintText}>Default Gateway: {DEFAULT_SERVER_IP}</Text>
+                </>
+              )}
 
               <View style={styles.modalButtonRow}>
                 {isProfileSet && (
@@ -1340,9 +1483,11 @@ function SurakshaApp() {
                 )}
                 <TouchableOpacity 
                   style={styles.btnModalSave}
-                  onPress={() => saveSettings(userName, phoneNumber, serverIp)}
+                  onPress={() => saveSettings(userName, phoneNumber, serverIp, userCity)}
                 >
-                  <Text style={styles.btnModalSaveText}>Save Profile</Text>
+                  <Text style={styles.btnModalSaveText}>
+                    {isProfileSet ? 'Save Profile' : 'Create Account & Activate Shield'}
+                  </Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -2243,5 +2388,46 @@ const styles = StyleSheet.create({
     color: '#ecfdf5',
     fontSize: 12,
     lineHeight: 17,
+  },
+  emptyGuardianCard: {
+    backgroundColor: '#0c1626',
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: '#1e3a5f',
+    alignItems: 'center',
+  },
+  emptyGuardianTitle: {
+    color: '#38bdf8',
+    fontSize: 14,
+    fontWeight: '800',
+    marginBottom: 6,
+  },
+  emptyGuardianText: {
+    color: '#94a3b8',
+    fontSize: 12,
+    textAlign: 'center',
+    lineHeight: 18,
+  },
+  onboardingDivider: {
+    height: 1,
+    backgroundColor: '#1e3a5f',
+    marginVertical: 14,
+  },
+  onboardingSectionTitle: {
+    color: '#38bdf8',
+    fontSize: 13,
+    fontWeight: '800',
+    marginBottom: 2,
+  },
+  advancedToggleBtn: {
+    marginTop: 10,
+    paddingVertical: 8,
+  },
+  advancedToggleText: {
+    color: '#64748b',
+    fontSize: 11,
+    fontWeight: '700',
   },
 });
