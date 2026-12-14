@@ -819,7 +819,7 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
         with transaction.atomic():
-            alert = SOSAlert.objects.select_for_update().select_related('district').get(pk=pk)
+            alert = SOSAlert.objects.select_for_update().get(pk=pk)
             if not officer.is_state_admin and officer.district_id != alert.district_id:
                 return Response(
                     {"error": "Jurisdictional Violation: You cannot claim incidents outside your district."},
@@ -887,7 +887,7 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
         with transaction.atomic():
-            alert = SOSAlert.objects.select_for_update().select_related('district').get(pk=pk)
+            alert = SOSAlert.objects.select_for_update().get(pk=pk)
             allowed, err_msg, is_override = _can_modify_alert(officer, alert)
             if not allowed:
                 return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
@@ -961,7 +961,7 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
         with transaction.atomic():
-            alert = SOSAlert.objects.select_for_update().select_related('district').get(pk=pk)
+            alert = SOSAlert.objects.select_for_update().get(pk=pk)
             allowed, err_msg, is_override = _can_modify_alert(officer, alert)
             if not allowed:
                 return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
@@ -1017,7 +1017,7 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
         with transaction.atomic():
-            alert = SOSAlert.objects.select_for_update().select_related('district').get(pk=pk)
+            alert = SOSAlert.objects.select_for_update().get(pk=pk)
             allowed, err_msg, is_override = _can_modify_alert(officer, alert)
             if not allowed:
                 return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
