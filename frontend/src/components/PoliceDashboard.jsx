@@ -20,6 +20,8 @@ import {
   Lock,
   Radio,
   Clock,
+  Save,
+  Check,
   X
 } from 'lucide-react';
 import { MapContainer, TileLayer, Marker, Popup, Circle, useMap } from 'react-leaflet';
@@ -143,6 +145,8 @@ export default function PoliceDashboard({ officerData, onLogout }) {
   const [actionError, setActionError] = useState(null);
   const [claimingCase, setClaimingCase] = useState(false);
   const [togglingStrobe, setTogglingStrobe] = useState(false);
+  const [savingNote, setSavingNote] = useState(false);
+  const [noteSavedFlash, setNoteSavedFlash] = useState(false);
   const [showAuditModal, setShowAuditModal] = useState(false);
   const [navEvent, setNavEvent] = useState(null);
   const strobeAudioCtxRef = useRef(null);
@@ -330,7 +334,9 @@ export default function PoliceDashboard({ officerData, onLogout }) {
 
   const updateAlertStatus = async (alertId, newStatus, actionType, defaultNotes = '', extraPayload = {}) => {
     const customNote = (extraPayload.customNotes !== undefined ? extraPayload.customNotes : officerNotes).trim();
-    const finalNotes = customNote ? `${customNote} (${defaultNotes})` : defaultNotes;
+    const finalNotes = customNote && defaultNotes
+      ? `${customNote} (${defaultNotes})`
+      : (customNote || defaultNotes);
     setActionError(null);
     const body = {
       status: newStatus,
@@ -394,6 +400,27 @@ export default function PoliceDashboard({ officerData, onLogout }) {
       setActionError('Network error while claiming case.');
     } finally {
       setClaimingCase(false);
+    }
+  };
+
+  const handleSaveOfficerNote = async () => {
+    const text = officerNotes.trim();
+    if (!selectedAlert || !text || savingNote || isLockedByOther) return;
+    setSavingNote(true);
+    try {
+      const ok = await updateAlertStatus(
+        selectedAlert.id,
+        '',
+        'OFFICER_REMARK_LOGGED',
+        '',
+        { customNotes: text }
+      );
+      if (ok) {
+        setNoteSavedFlash(true);
+        setTimeout(() => setNoteSavedFlash(false), 2000);
+      }
+    } finally {
+      setSavingNote(false);
     }
   };
 
@@ -874,11 +901,27 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                     <input
                       type="text"
                       className="officer-notes-input"
-                      placeholder={isLockedByOther ? 'Case locked by assigned officer' : 'Optional call verification remarks / patrol unit note...'}
-                      disabled={isLockedByOther}
+                      placeholder={isLockedByOther ? 'Case locked by assigned officer' : 'Optional call verification remarks / patrol unit note... (Enter to save)'}
+                      disabled={isLockedByOther || savingNote}
                       value={officerNotes}
                       onChange={(e) => setOfficerNotes(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && officerNotes.trim()) {
+                          e.preventDefault();
+                          handleSaveOfficerNote();
+                        }
+                      }}
                     />
+                    <button
+                      type="button"
+                      className={`btn-protocol save-note ${noteSavedFlash ? 'saved' : ''}`}
+                      disabled={isLockedByOther || savingNote || (!officerNotes.trim() && !noteSavedFlash)}
+                      onClick={handleSaveOfficerNote}
+                      title="Save remark directly to this case's Legal Audit Trail without changing status"
+                    >
+                      {noteSavedFlash ? <Check size={14} /> : <Save size={14} />}
+                      {noteSavedFlash ? 'SAVED' : (savingNote ? 'SAVING...' : 'SAVE')}
+                    </button>
                     <button
                       type="button"
                       className={`btn-audit-log-icon ${showAuditModal ? 'active' : ''}`}

@@ -666,6 +666,10 @@
   transition: all 0.15s;
 }
 
+.btn-protocol.save-note { background: #0284c7; color: #ffffff; }
+.btn-protocol.save-note:hover:not(:disabled) { background: #0369a1; }
+.btn-protocol.save-note.saved { background: #10b981; color: #ffffff; opacity: 1; }
+
 .btn-protocol.dispatch { background: #dc2626; color: #ffffff; }
 .btn-protocol.dispatch:hover { background: #b91c1c; }
 
