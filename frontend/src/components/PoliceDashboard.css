@@ -1535,34 +1535,46 @@
   box-shadow: 0 0 32px rgba(56, 189, 248, 0.25);
   border-radius: 12px;
   width: 92%;
-  max-width: 480px;
+  max-width: 500px;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
 }
 
+.dispatch-modal-box .fir-modal-header,
+.dispatch-modal-box .fir-modal-actions {
+  flex-shrink: 0;
+}
+
 .dispatch-modal-body {
-  padding: 18px 20px;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow-y: auto;
 }
 
 .dispatch-label {
   color: #94a3b8;
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   font-weight: 700;
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
-.dispatch-input {
+.officer-notes-input.dispatch-input {
   width: 100%;
-  flex: none;
-  padding: 8px 11px;
-  font-size: 0.8rem;
+  min-width: 0;
+  height: 38px;
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  font-size: 0.84rem;
+  box-sizing: border-box;
 }
 
 .eta-chips-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   align-items: center;
 }
@@ -1572,10 +1584,11 @@
   border: 1px solid #334155;
   color: #cbd5e1;
   border-radius: 6px;
-  padding: 6px 10px;
+  padding: 7px 11px;
   font-size: 0.74rem;
   font-weight: 800;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .eta-chip.active {
@@ -1584,12 +1597,16 @@
   color: #ffffff;
 }
 
-.eta-custom-input {
-  width: 72px;
-  min-width: 64px;
-  flex: none;
+.officer-notes-input.eta-custom-input {
+  width: 68px;
+  min-width: 60px;
+  height: 34px;
+  flex: 0 0 auto;
   padding: 6px 8px;
+  font-size: 0.82rem;
   text-align: center;
+  box-sizing: border-box;
+  margin-left: auto;
 }
 
 .btn-done:hover {
