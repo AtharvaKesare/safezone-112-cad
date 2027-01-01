@@ -1,0 +1,8 @@
+# Optional ArcFace 512-D Biometric Dependencies
+# Install ONLY on machines/servers with >= 1 GB RAM (do NOT add to Render Free 512 MB requirements.txt).
+# Usage:
+#   pip install -r requirements-arcface.txt
+#   export BIOMETRIC_BACKEND=insightface
+#   export INSIGHTFACE_MODEL=buffalo_sc
+onnxruntime>=1.19
+insightface>=0.7.3

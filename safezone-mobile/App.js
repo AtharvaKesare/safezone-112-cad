@@ -102,10 +102,18 @@ function SurakshaApp() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [showServerAdvanced, setShowServerAdvanced] = useState(false);
 
-  // Optional 1st Guardian during first-time account creation
-  const [setupGuardianName, setSetupGuardianName] = useState('');
-  const [setupGuardianPhone, setSetupGuardianPhone] = useState('');
-  const [setupGuardianRelation, setSetupGuardianRelation] = useState('Parent');
+  // Mandatory 2 Guardians (+ optional 3rd) during first-time account creation
+  const [setupG1Name, setSetupG1Name] = useState('');
+  const [setupG1Phone, setSetupG1Phone] = useState('');
+  const [setupG1Relation, setSetupG1Relation] = useState('Parent');
+  const [setupG2Name, setSetupG2Name] = useState('');
+  const [setupG2Phone, setSetupG2Phone] = useState('');
+  const [setupG2Relation, setSetupG2Relation] = useState('Sibling');
+  const [setupG3Name, setSetupG3Name] = useState('');
+  const [setupG3Phone, setSetupG3Phone] = useState('');
+  const [setupG3Relation, setSetupG3Relation] = useState('Friend');
+  const [lastGuardianDispatch, setLastGuardianDispatch] = useState(null);
+  const [lastSosMessage, setLastSosMessage] = useState('');
 
   // 5 Emergency Guardians / Contacts
   const [guardians, setGuardians] = useState([]);
@@ -215,6 +223,8 @@ function SurakshaApp() {
               const firItem = await res.json();
               setSelectedFir(firItem);
             }
+          } else if (data.type === 'GUARDIAN_SOS' && data.maps_url) {
+            Linking.openURL(data.maps_url).catch(() => {});
           }
         } catch (e) {}
       });
@@ -620,6 +630,52 @@ function SurakshaApp() {
     }
 
     const wasNewUser = !isProfileSet;
+    const myTail = phoneDigits.slice(-10);
+
+    // Mandatory 2 guardians (with optional 3rd slot) during account creation
+    let signupGuardians = [];
+    if (wasNewUser) {
+      const slots = [
+        { num: 1, name: setupG1Name.trim(), phone: setupG1Phone.trim(), relation: setupG1Relation.trim() || 'Parent', required: true },
+        { num: 2, name: setupG2Name.trim(), phone: setupG2Phone.trim(), relation: setupG2Relation.trim() || 'Sibling', required: true },
+        { num: 3, name: setupG3Name.trim(), phone: setupG3Phone.trim(), relation: setupG3Relation.trim() || 'Friend', required: false },
+      ];
+      const seenTails = new Set([myTail]);
+      for (const s of slots) {
+        const sDigits = s.phone.replace(/[^0-9]/g, '');
+        if (!s.required && !s.name && !s.phone) continue;
+        if (!s.name || s.name.length < 2) {
+          Alert.alert(
+            `Guardian ${s.num} Required`,
+            `Please enter Guardian ${s.num}'s full name. At least 2 emergency guardians are mandatory so your live GPS SOS alert reaches trusted contacts.`
+          );
+          return;
+        }
+        if (sDigits.length < 10) {
+          Alert.alert(
+            `Guardian ${s.num} Number Invalid`,
+            `Please enter a valid 10-digit mobile number for Guardian ${s.num} (${s.name}).`
+          );
+          return;
+        }
+        const tail = sDigits.slice(-10);
+        if (seenTails.has(tail)) {
+          Alert.alert(
+            'Duplicate Phone Number',
+            `Guardian ${s.num}'s mobile number must be different from your own number and from other guardians.`
+          );
+          return;
+        }
+        seenTails.add(tail);
+        signupGuardians.push({
+          id: `${Date.now()}_${s.num}`,
+          name: s.name,
+          phone: s.phone,
+          relation: s.relation,
+        });
+      }
+    }
+
     const cleanIp = (ip || '').trim() || DEFAULT_SERVER_IP;
     await AsyncStorage.setItem('@user_name', cleanName);
     await AsyncStorage.setItem('@user_phone', cleanPhone);
@@ -635,22 +691,23 @@ function SurakshaApp() {
     userCityRef.current = cleanCity;
     serverIpRef.current = cleanIp;
 
-    // Optionally add 1st emergency guardian entered during registration
-    if (wasNewUser && setupGuardianName.trim() && setupGuardianPhone.trim()) {
-      const firstGuardian = {
-        id: Date.now().toString(),
-        name: setupGuardianName.trim(),
-        phone: setupGuardianPhone.trim(),
-        relation: setupGuardianRelation.trim() || 'Parent',
-      };
-      const backendId = await syncGuardianToBackend(firstGuardian);
-      if (backendId) firstGuardian.backendId = backendId;
-      const nextGuardians = [firstGuardian];
-      setGuardians(nextGuardians);
-      await AsyncStorage.setItem('@emergency_contacts', JSON.stringify(nextGuardians));
-      setSetupGuardianName('');
-      setSetupGuardianPhone('');
-      setSetupGuardianRelation('Parent');
+    // Sync all 2–3 mandatory signup guardians to backend & local storage
+    if (wasNewUser && signupGuardians.length > 0) {
+      for (const g of signupGuardians) {
+        const backendId = await syncGuardianToBackend(g);
+        if (backendId) g.backendId = backendId;
+      }
+      setGuardians(signupGuardians);
+      await AsyncStorage.setItem('@emergency_contacts', JSON.stringify(signupGuardians));
+      setSetupG1Name('');
+      setSetupG1Phone('');
+      setSetupG1Relation('Parent');
+      setSetupG2Name('');
+      setSetupG2Phone('');
+      setSetupG2Relation('Sibling');
+      setSetupG3Name('');
+      setSetupG3Phone('');
+      setSetupG3Relation('Friend');
     }
 
     setIsProfileSet(true);
@@ -661,7 +718,7 @@ function SurakshaApp() {
     Alert.alert(
       wasNewUser ? 'Welcome to SafeZone!' : 'Profile Updated',
       wasNewUser
-        ? `Your citizen account is active.\n\nName: ${cleanName}\nMobile: ${cleanPhone}${cleanCity ? `\nCity: ${cleanCity}` : ''}\n\nYou can now press SOS or shake your phone 3 times in an emergency.`
+        ? `Your citizen account is active.\n\nName: ${cleanName}\nMobile: ${cleanPhone}${cleanCity ? `\nCity: ${cleanCity}` : ''}\nEmergency Guardians: ${signupGuardians.length} registered & synced\n\nPress SOS or shake your phone 3 times to alert Police 112 CAD and your guardians with live GPS.`
         : `Name: ${cleanName}\nMobile: ${cleanPhone}\nGateway: ${formatGatewayLabel(cleanIp)}`
     );
   };
@@ -742,6 +799,13 @@ function SurakshaApp() {
   };
 
   const removeGuardian = async (id) => {
+    if (guardians.length <= 2) {
+      Alert.alert(
+        'Minimum 2 Guardians Required',
+        'For your safety, at least 2 emergency guardians must stay registered. Add a replacement guardian first before removing this one.'
+      );
+      return;
+    }
     const target = guardians.find(g => g.id === id);
     if (target?.backendId) {
       const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
@@ -1040,20 +1104,37 @@ function SurakshaApp() {
         lastPoliceStatusRef.current = 'PENDING';
         setPoliceStatusBadge('📡 DISTRESS BEACON ACTIVE ON POLICE CAD DESK');
 
+        const gd = data.guardian_dispatch || null;
+        setLastGuardianDispatch(gd);
+        setLastSosMessage(sosMessage);
+
         const guardianPhones = guardians.map(g => g.phone).join(',');
         const smsSep = Platform.OS === 'ios' ? '&' : '?';
+        const serverSmsSent = gd && gd.sms_mode === 'twilio_sms' && gd.sms_sent > 0;
+        const guardianStatusLine = serverSmsSent
+          ? `✅ Server SMS sent automatically to ${gd.sms_sent}/${gd.total_guardians} guardian(s)!`
+          : `📲 Tap below to send live GPS SMS/WhatsApp to your ${guardians.length} guardian(s) now.`;
+
         Alert.alert(
           '🚨 EMERGENCY SOS TRANSMITTED',
-          `Your distress beacon has reached Police CAD HQ.\n\nCitizen: ${currentName} (${currentPhone})\nAssigned District: ${data.district_name || data.district_code || 'Auto-Routed'}\nDate & Time: ${formatDateTime(data.created_at || new Date().toISOString())}\nGPS: ${currentLat.toFixed(5)}, ${currentLng.toFixed(5)}\nLocality: ${currentAddress}\n\nBroadcast dispatch to ${guardians.length} Guardians ready.`,
+          `Your distress beacon has reached Police CAD HQ.\n\nCitizen: ${currentName} (${currentPhone})\nAssigned District: ${data.district_name || data.district_code || 'Auto-Routed'}\nDate & Time: ${formatDateTime(data.created_at || new Date().toISOString())}\nGPS: ${currentLat.toFixed(5)}, ${currentLng.toFixed(5)}\nLocality: ${currentAddress}\n\n${guardianStatusLine}`,
           [
-            {
-              text: `SMS ${guardians.length} Guardians`,
-              onPress: () => {
-                if (guardians.length > 0) {
-                  Linking.openURL(`sms:${guardianPhones}${smsSep}body=${encodeURIComponent(sosMessage)}`).catch(() => {});
-                }
-              },
-            },
+            ...(guardians.length > 0
+              ? [
+                  {
+                    text: `SMS ${guardians.length} Guardians`,
+                    onPress: () => {
+                      Linking.openURL(`sms:${guardianPhones}${smsSep}body=${encodeURIComponent(sosMessage)}`).catch(() => {});
+                    },
+                  },
+                  {
+                    text: 'WhatsApp',
+                    onPress: () => {
+                      Linking.openURL(`whatsapp://send?text=${encodeURIComponent(sosMessage)}`).catch(() => Alert.alert('WhatsApp Not Installed'));
+                    },
+                  },
+                ]
+              : []),
             { text: 'OK' },
           ]
         );
@@ -1101,6 +1182,8 @@ function SurakshaApp() {
     setLastAlertId(null);
     setLastAlertCreatedAt(null);
     setDispatchInfo(null);
+    setLastGuardianDispatch(null);
+    setLastSosMessage('');
     lastAlertIdRef.current = null;
     lastPoliceStatusRef.current = 'IDLE';
     setPoliceStatusBadge(null);
@@ -1301,6 +1384,55 @@ function SurakshaApp() {
                 Requires 3 deliberate violent jerks in 1.5s. Walking or pocket handling will not trigger false alarms.
               </Text>
             </View>
+
+            {/* Warning if existing account has fewer than 2 guardians */}
+            {isProfileSet && guardians.length < 2 && (
+              <TouchableOpacity
+                style={styles.guardianWarnBanner}
+                onPress={() => setActiveTab('GUARDIANS')}
+              >
+                <Text style={styles.guardianWarnText}>
+                  ⚠️ Only {guardians.length}/2 mandatory guardian(s) added. Tap here to add at least 2 so SOS alerts reach family!
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {/* Guardian Live GPS Dispatch Strip while SOS is active */}
+            {sosStatus === 'SENT' && guardians.length > 0 && (
+              <View style={styles.guardianDispatchCard}>
+                <Text style={styles.guardianDispatchTitle}>
+                  {lastGuardianDispatch?.sms_mode === 'twilio_sms' && lastGuardianDispatch?.sms_sent > 0
+                    ? `✅ Auto-SMS Sent to ${lastGuardianDispatch.sms_sent}/${lastGuardianDispatch.total_guardians} Guardians`
+                    : `📲 Alert Your ${guardians.length} Guardians with Live GPS`}
+                </Text>
+                <View style={styles.guardianDispatchBtnRow}>
+                  <TouchableOpacity
+                    style={styles.btnSendGuardianSms}
+                    onPress={() => {
+                      const phones = guardians.map(g => g.phone).join(',');
+                      const smsSep = Platform.OS === 'ios' ? '&' : '?';
+                      const lat = locationRef.current ? locationRef.current.latitude : 18.61863;
+                      const lng = locationRef.current ? locationRef.current.longitude : 73.74808;
+                      const msg = lastSosMessage || `🚨 EMERGENCY SOS ALERT from ${userName}!\n📍 Live Location: ${addressText}\n🗺️ https://maps.google.com/?q=${lat.toFixed(5)},${lng.toFixed(5)}`;
+                      Linking.openURL(`sms:${phones}${smsSep}body=${encodeURIComponent(msg)}`).catch(() => {});
+                    }}
+                  >
+                    <Text style={styles.btnSendGuardianSmsText}>💬 SMS All ({guardians.length})</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.btnSendGuardianWa}
+                    onPress={() => {
+                      const lat = locationRef.current ? locationRef.current.latitude : 18.61863;
+                      const lng = locationRef.current ? locationRef.current.longitude : 73.74808;
+                      const msg = lastSosMessage || `🚨 EMERGENCY SOS ALERT from ${userName}!\n📍 Live Location: ${addressText}\n🗺️ https://maps.google.com/?q=${lat.toFixed(5)},${lng.toFixed(5)}`;
+                      Linking.openURL(`whatsapp://send?text=${encodeURIComponent(msg)}`).catch(() => Alert.alert('WhatsApp Not Installed'));
+                    }}
+                  >
+                    <Text style={styles.btnSendGuardianSmsText}>🟢 WhatsApp</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
 
             {/* Giant SOS Panic Button */}
             <View style={styles.sosContainer}>
@@ -1692,37 +1824,81 @@ function SurakshaApp() {
               {!isProfileSet && (
                 <>
                   <View style={styles.onboardingDivider} />
-                  <Text style={styles.onboardingSectionTitle}>1st Emergency Guardian (Optional)</Text>
+                  <Text style={styles.onboardingSectionTitle}>Emergency Guardians (Minimum 2 Required *)</Text>
                   <Text style={styles.ipHintText}>
-                    You can also add up to 5 guardians later in the Guardians tab.
+                    When you press SOS or shake your phone, your exact live GPS link and alert go to these guardians and Police 112 CAD.
                   </Text>
 
-                  <Text style={styles.inputLabel}>Guardian Name</Text>
+                  <Text style={styles.guardianSlotHeader}>Guardian 1 (Required *)</Text>
                   <TextInput
                     style={styles.modalInput}
-                    placeholder="e.g. Mom / Dad / Friend"
+                    placeholder="Full name (e.g. Mom / Dad)"
                     placeholderTextColor="#64748b"
-                    value={setupGuardianName}
-                    onChangeText={setSetupGuardianName}
+                    value={setupG1Name}
+                    onChangeText={setSetupG1Name}
                   />
-
-                  <Text style={styles.inputLabel}>Guardian Mobile Number</Text>
                   <TextInput
-                    style={styles.modalInput}
-                    placeholder="e.g. +91 98220 11111"
+                    style={[styles.modalInput, { marginTop: 6 }]}
+                    placeholder="10-digit mobile number (e.g. +91 98220 11111)"
                     placeholderTextColor="#64748b"
                     keyboardType="phone-pad"
-                    value={setupGuardianPhone}
-                    onChangeText={setSetupGuardianPhone}
+                    value={setupG1Phone}
+                    onChangeText={setSetupG1Phone}
+                  />
+                  <TextInput
+                    style={[styles.modalInput, { marginTop: 6 }]}
+                    placeholder="Relationship (e.g. Mother / Father)"
+                    placeholderTextColor="#64748b"
+                    value={setupG1Relation}
+                    onChangeText={setSetupG1Relation}
                   />
 
-                  <Text style={styles.inputLabel}>Relationship</Text>
+                  <Text style={styles.guardianSlotHeader}>Guardian 2 (Required *)</Text>
                   <TextInput
                     style={styles.modalInput}
-                    placeholder="e.g. Parent / Sibling / Friend"
+                    placeholder="Full name (e.g. Brother / Sister / Friend)"
                     placeholderTextColor="#64748b"
-                    value={setupGuardianRelation}
-                    onChangeText={setSetupGuardianRelation}
+                    value={setupG2Name}
+                    onChangeText={setSetupG2Name}
+                  />
+                  <TextInput
+                    style={[styles.modalInput, { marginTop: 6 }]}
+                    placeholder="10-digit mobile number (e.g. +91 98220 22222)"
+                    placeholderTextColor="#64748b"
+                    keyboardType="phone-pad"
+                    value={setupG2Phone}
+                    onChangeText={setSetupG2Phone}
+                  />
+                  <TextInput
+                    style={[styles.modalInput, { marginTop: 6 }]}
+                    placeholder="Relationship (e.g. Sibling / Spouse / Friend)"
+                    placeholderTextColor="#64748b"
+                    value={setupG2Relation}
+                    onChangeText={setSetupG2Relation}
+                  />
+
+                  <Text style={styles.guardianSlotHeader}>Guardian 3 (Optional — Recommended)</Text>
+                  <TextInput
+                    style={styles.modalInput}
+                    placeholder="Full name (optional)"
+                    placeholderTextColor="#64748b"
+                    value={setupG3Name}
+                    onChangeText={setSetupG3Name}
+                  />
+                  <TextInput
+                    style={[styles.modalInput, { marginTop: 6 }]}
+                    placeholder="10-digit mobile number (optional)"
+                    placeholderTextColor="#64748b"
+                    keyboardType="phone-pad"
+                    value={setupG3Phone}
+                    onChangeText={setSetupG3Phone}
+                  />
+                  <TextInput
+                    style={[styles.modalInput, { marginTop: 6 }]}
+                    placeholder="Relationship (e.g. Friend / Relative)"
+                    placeholderTextColor="#64748b"
+                    value={setupG3Relation}
+                    onChangeText={setSetupG3Relation}
                   />
                 </>
               )}
@@ -2754,5 +2930,65 @@ const styles = StyleSheet.create({
     color: '#052e16',
     fontSize: 13,
     fontWeight: '900',
+  },
+  guardianSlotHeader: {
+    color: '#fbbf24',
+    fontSize: 11,
+    fontWeight: '800',
+    marginTop: 12,
+    marginBottom: 4,
+    textTransform: 'uppercase',
+  },
+  guardianWarnBanner: {
+    backgroundColor: 'rgba(245, 158, 11, 0.16)',
+    borderWidth: 1.5,
+    borderColor: '#f59e0b',
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 10,
+  },
+  guardianWarnText: {
+    color: '#fde68a',
+    fontSize: 11,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  guardianDispatchCard: {
+    backgroundColor: '#0c1f30',
+    borderWidth: 1.5,
+    borderColor: '#38bdf8',
+    borderRadius: 12,
+    padding: 10,
+    marginBottom: 10,
+  },
+  guardianDispatchTitle: {
+    color: '#e0f2fe',
+    fontSize: 11,
+    fontWeight: '800',
+    textAlign: 'center',
+    marginBottom: 8,
+  },
+  guardianDispatchBtnRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  btnSendGuardianSms: {
+    flex: 1,
+    backgroundColor: '#2563eb',
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  btnSendGuardianWa: {
+    flex: 1,
+    backgroundColor: '#059669',
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  btnSendGuardianSmsText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '800',
   },
 });

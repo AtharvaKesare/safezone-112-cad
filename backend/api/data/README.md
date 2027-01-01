@@ -1,18 +1,17 @@
-# Real Incident Dataset Drop-In Folder
+# Maharashtra NCRB Crime Dataset & ML Pipeline
 
-To switch SafeZone's spatio-temporal risk classifier from the built-in **606-row calibrated synthetic baseline** to real historical police/NCRB incident data:
+## Active Dataset (`maharashtra_incidents.csv`)
+SafeZone's spatio-temporal risk classifier (`api/ml_engine.py`) now trains on **`maharashtra_incidents.csv`**, derived reproducibly via **`build_ncrb_dataset.py`** from the real unmodified **NCRB Crime in India 2014** district-wise data stored in **`ncrb_maharashtra_2014_raw.csv`** (46 Maharashtra police commissionerates & rural units, sourced from `navneet-nmk/Indian-Crime-Data`).
 
-1. Place your CSV file here as `maharashtra_incidents.csv` (or set the `RISK_DATASET_CSV` environment variable to any file path).
-2. Required columns:
+### Transparency Note
+- **Observed NCRB columns:** annual district totals for crimes against women (`Rape`, `Attempt to commit Rape`, `Kidnapping & Abduction of Women`, `Assault on Women with intent to outrage her Modesty`, `Insult to the Modesty of Women`, `Cruelty by Husband or his Relatives`), `Stalking`, `Sexual Harassment`, `Robbery`, and `Total Cognizable IPC crimes`.
+- **Modeled contextual columns:** Because NCRB publishes annual aggregates (not hourly street-light logs), `build_ncrb_dataset.py` pairs each real district's log-normalized incident intensity with daytime/dusk/night temporal, lighting, and crowd scenarios (`46 × 15 = 690` rows).
+
+## Updating with Newer NCRB / Local Police CSVs
+1. Replace `maharashtra_incidents.csv` (or set `RISK_DATASET_CSV`) with any CSV containing:
    `hour,day_of_week,incident_count,lighting_score,crowd_score,label`
-   - `hour`: integer `0`–`23`
-   - `day_of_week`: integer `0` (Monday) – `6` (Sunday)
-   - `incident_count`: nearby historical incident count (numeric)
-   - `lighting_score`: `0` (unlit) – `10` (well-lit)
-   - `crowd_score`: `0` (deserted) – `10` (crowded)
-   - `label`: `SAFE`, `MODERATE`, or `UNSAFE` (or `0`, `1`, `2`)
-3. Run:
+2. Run:
    ```bash
    python manage.py train_risk_model
    ```
-   The engine automatically engineers `is_night`, `is_weekend`, and `vulnerability_index`, runs Stratified 5-Fold Cross-Validation across `RandomForest`, `ExtraTrees`, and `GradientBoosting`, selects the best macro-F1 model, and publishes metrics at `GET /api/ml/metrics/`.
+   Metrics publish live at `GET /api/ml/metrics/`.

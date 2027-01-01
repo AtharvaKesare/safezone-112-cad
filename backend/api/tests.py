@@ -393,3 +393,39 @@ class SafeZoneIntegrationTests(APITestCase):
         r_v2_login = self.client.post('/api/auth/biometric-login/', {'frames': [face_1, face_1_var]}, format='json')
         self.assertEqual(r_v2_login.status_code, 200)
         self.assertEqual(r_v2_login.json()['officer']['badge_id'], 'MH-PUN-401')
+
+    def test_sos_auto_dispatches_registered_guardians(self):
+        # Register 2 mandatory guardians for citizen
+        self.client.post('/api/contacts/', {
+            'citizen_phone': '+91 95555 11111',
+            'name': 'Mother',
+            'phone_number': '+91 98220 11111',
+            'relationship': 'Parent',
+        }, format='json')
+        self.client.post('/api/contacts/', {
+            'citizen_phone': '+91 95555 11111',
+            'name': 'Brother',
+            'phone_number': '+91 98220 22222',
+            'relationship': 'Sibling',
+        }, format='json')
+
+        # Trigger SOS -> backend automatically discovers & processes both guardians
+        r = self.client.post('/api/sos/', {
+            'user_name': 'Aarohi Test',
+            'phone_number': '9555511111',
+            'latitude': 18.6186,
+            'longitude': 73.7481,
+            'trigger_method': 'SOS',
+        }, format='json')
+        self.assertEqual(r.status_code, 201)
+        gd = r.json().get('guardian_dispatch', {})
+        self.assertEqual(gd.get('total_guardians'), 2)
+        self.assertEqual(len(gd.get('recipients', [])), 2)
+        self.assertIn('maps_url', gd)
+        actions = [log['action_type'] for log in r.json().get('audit_logs', [])]
+        self.assertIn('GUARDIAN_ALERT_DISPATCHED', actions)
+
+        # Telephony status reports both VoIP and guardian SMS configuration
+        t_st = self.client.get('/api/telephony/status/').json()
+        self.assertIn('guardian_sms', t_st)
+        self.assertIn('sms_configured', t_st['guardian_sms'])

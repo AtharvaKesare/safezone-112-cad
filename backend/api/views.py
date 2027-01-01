@@ -27,6 +27,7 @@ from .auth_tokens import issue_officer_token, resolve_officer_from_request
 from .realtime import broadcast_alert_event
 from .push_notifications import send_citizen_push, is_valid_expo_token
 from .telephony import get_telephony_status, initiate_bridge_call, normalize_phone_e164
+from .guardian_notifier import notify_guardians_for_alert, get_guardian_sms_status
 
 SENIOR_RANK_KEYWORDS = ('DGP', 'ADGP', 'DIG', 'ADDL. CP', 'JOINT COMMISSIONER', 'DIRECTOR GENERAL')
 VALID_SOS_STATUSES = {code for code, _ in SOSAlert.STATUS_CHOICES}
@@ -706,8 +707,8 @@ def biometric_engine_info(request):
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def telephony_status(request):
-    """Report whether cloud VoIP bridging (Twilio/Exotel) is configured or `tel:` fallback is active."""
-    return Response(get_telephony_status(), status=status.HTTP_200_OK)
+    """Report whether cloud VoIP bridging (Twilio/Exotel) and guardian SMS are configured."""
+    return Response({**get_telephony_status(), "guardian_sms": get_guardian_sms_status()}, status=status.HTTP_200_OK)
 
 
 @api_view(['POST'])
@@ -800,7 +801,39 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
                 return Response({"error": "Invalid GPS coordinates."}, status=status.HTTP_400_BAD_REQUEST)
         except (TypeError, ValueError):
             return Response({"error": "Numeric latitude and longitude are required."}, status=status.HTTP_400_BAD_REQUEST)
-        return super().create(request, *args, **kwargs)
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        alert = serializer.instance
+
+        # Auto-notify all registered emergency guardians for this citizen's phone
+        g_pks = _matching_phone_pks(
+            EmergencyContact.objects.only('id', 'citizen_phone'),
+            'citizen_phone',
+            alert.phone_number,
+        )
+        guardians = list(EmergencyContact.objects.filter(pk__in=g_pks))
+        guardian_dispatch = notify_guardians_for_alert(alert, guardians)
+        if guardians:
+            names = ", ".join(f"{g.name} ({g.phone_number})" for g in guardians[:5])
+            DispatchAuditLog.objects.create(
+                sos_alert=alert,
+                officer_badge="SYSTEM",
+                officer_name="Guardian Alert Engine",
+                officer_station="SafeZone Multi-Channel Dispatch",
+                action_type="GUARDIAN_ALERT_DISPATCHED",
+                remarks=(
+                    f"Processed {len(guardians)} guardian(s) [{names}]. "
+                    f"SMS mode: {guardian_dispatch['sms_mode']} (sent: {guardian_dispatch['sms_sent']}, failed: {guardian_dispatch['sms_failed']}). "
+                    f"Push queued: {guardian_dispatch['push_dispatched']}."
+                ),
+            )
+            alert = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
+
+        payload = self.get_serializer(alert).data
+        payload["guardian_dispatch"] = guardian_dispatch
+        headers = self.get_success_headers(payload)
+        return Response(payload, status=status.HTTP_201_CREATED, headers=headers)
 
     def list(self, request, *args, **kwargs):
         officer = resolve_officer_from_request(request)
