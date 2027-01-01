@@ -5,7 +5,7 @@ services:
     rootDir: backend
     plan: free
     buildCommand: "bash build.sh"
-    startCommand: "gunicorn safezone_core.wsgi:application --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120"
+    startCommand: "daphne -b 0.0.0.0 -p $PORT safezone_core.asgi:application"
     healthCheckPath: /health/
     envVars:
       - key: PYTHON_VERSION

@@ -21,6 +21,20 @@ import { Accelerometer } from 'expo-sensors';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Device from 'expo-device';
+import Constants from 'expo-constants';
+import * as Notifications from 'expo-notifications';
+
+try {
+  Notifications.setNotificationHandler({
+    handleNotification: async () => ({
+      shouldShowBanner: true,
+      shouldShowList: true,
+      shouldPlaySound: true,
+      shouldSetBadge: false,
+    }),
+  });
+} catch (e) {}
 
 const { width } = Dimensions.get('window');
 
@@ -123,6 +137,7 @@ function SurakshaApp() {
 
   // Visual Strobe, Torch, Siren & Fake Call State
   const [isSirenActive, setIsSirenActive] = useState(false);
+  const [pushStatus, setPushStatus] = useState('Not initialized yet');
   const [serverStrobeLocked, setServerStrobeLocked] = useState(false);
   const [strobeOwnerLabel, setStrobeOwnerLabel] = useState('');
   const [strobeFlashOn, setStrobeFlashOn] = useState(false);
@@ -188,8 +203,26 @@ function SurakshaApp() {
     startLocationEngine();
     const cleanupShake = initSmartShakeSensor();
 
+    let notifResponseSub = null;
+    try {
+      notifResponseSub = Notifications.addNotificationResponseReceivedListener(async (response) => {
+        try {
+          const data = response?.notification?.request?.content?.data || {};
+          if (data.type === 'FIR_RECEIVED' && data.alert_id) {
+            const activeIp = serverIpRef.current || DEFAULT_SERVER_IP;
+            const res = await fetch(`${buildApiBase(activeIp)}/sos/${data.alert_id}/`);
+            if (res.ok) {
+              const firItem = await res.json();
+              setSelectedFir(firItem);
+            }
+          }
+        } catch (e) {}
+      });
+    } catch (e) {}
+
     return () => {
       cleanupShake && cleanupShake();
+      notifResponseSub?.remove?.();
       if (locationWatcherRef.current) {
         locationWatcherRef.current.remove();
         locationWatcherRef.current = null;
@@ -197,6 +230,79 @@ function SurakshaApp() {
       Vibration.cancel();
     };
   }, []);
+
+  // Register Expo Push token when citizen profile is active (safe no-op in Android Expo Go)
+  const registerDevicePushToken = async (phoneOverride = null, ipOverride = null) => {
+    const phone = (phoneOverride || phoneNumberRef.current || '').trim();
+    const activeIp = ipOverride || serverIpRef.current || DEFAULT_SERVER_IP;
+    if (!phone || phone.replace(/[^0-9]/g, '').length < 7) return;
+
+    const isExpoGoAndroid =
+      Platform.OS === 'android' &&
+      (Constants?.executionEnvironment === 'storeClient' || Constants?.appOwnership === 'expo');
+    if (isExpoGoAndroid) {
+      setPushStatus('Active via live polling (Expo Go limits remote push; full push enabled in APK)');
+      return;
+    }
+    if (!Device.isDevice) {
+      setPushStatus('Simulator/emulator detected (physical device required for push)');
+      return;
+    }
+
+    try {
+      if (Platform.OS === 'android') {
+        await Notifications.setNotificationChannelAsync('safezone-emergency', {
+          name: 'SafeZone Emergency Alerts',
+          importance: Notifications.AndroidImportance.MAX,
+          vibrationPattern: [0, 350, 120, 350],
+          lightColor: '#ef4444',
+        });
+      }
+
+      const existing = await Notifications.getPermissionsAsync();
+      let finalStatus = existing.status;
+      if (finalStatus !== 'granted') {
+        const req = await Notifications.requestPermissionsAsync();
+        finalStatus = req.status;
+      }
+      if (finalStatus !== 'granted') {
+        setPushStatus('Notification permission denied in OS settings');
+        return;
+      }
+
+      const projectId =
+        Constants?.expoConfig?.extra?.eas?.projectId || Constants?.easConfig?.projectId || undefined;
+      if (!projectId) {
+        setPushStatus('Pending EAS project ID (run eas init / eas build for standalone APK)');
+        return;
+      }
+
+      const tokenRes = await Notifications.getExpoPushTokenAsync({ projectId });
+      const expoToken = tokenRes?.data || '';
+      if (!expoToken) {
+        setPushStatus('Could not obtain Expo Push Token');
+        return;
+      }
+
+      const resp = await fetch(`${buildApiBase(activeIp)}/push/register/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone_number: phone,
+          expo_push_token: expoToken,
+          platform: Platform.OS,
+          device_label: Device.modelName || Platform.OS,
+        }),
+      });
+      if (resp.ok) {
+        setPushStatus('Connected (Instant Expo Push enabled)');
+      } else {
+        setPushStatus('Token obtained; backend registration failed');
+      }
+    } catch (e) {
+      setPushStatus('Live polling fallback (push unavailable in this build)');
+    }
+  };
 
   const serverStrobeLockedRef = useRef(false);
   const cameraPermAskedRef = useRef(false);
@@ -483,6 +589,7 @@ function SurakshaApp() {
         userNameRef.current = storedName;
         phoneNumberRef.current = storedPhone;
         setIsProfileSet(true);
+        registerDevicePushToken(storedPhone, serverIpRef.current);
       } else {
         // First-time user: require real account registration (no demo auto-login)
         setIsProfileSet(false);
@@ -550,6 +657,7 @@ function SurakshaApp() {
     setShowEditModal(false);
     setShowServerAdvanced(false);
     checkGatewayHealth(cleanIp);
+    registerDevicePushToken(cleanPhone, cleanIp);
     Alert.alert(
       wasNewUser ? 'Welcome to SafeZone!' : 'Profile Updated',
       wasNewUser
@@ -1425,6 +1533,7 @@ function SurakshaApp() {
                 Enter your local Wi-Fi IP for LAN testing, or a full https:// URL when connected to the deployed cloud server.
               </Text>
               <Text style={styles.profileField}>Current Gateway: <Text style={styles.boldText}>{formatGatewayLabel(serverIp)}</Text></Text>
+              <Text style={styles.profileField}>Push Notifications: <Text style={styles.boldText}>{pushStatus}</Text></Text>
             </View>
 
             <TouchableOpacity 

@@ -1,9 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { MapContainer, TileLayer, Marker, Popup, Circle } from 'react-leaflet';
 import { AlertTriangle, ShieldCheck, Navigation, CheckCircle, Smartphone, Volume2, ShieldAlert } from 'lucide-react';
+import { API_BASE } from '../config';
 import './MobileApp.css';
-
-const API_BASE = 'http://localhost:8000/api';
 
 export default function MobileApp() {
   const [location, setLocation] = useState({ lat: 18.6298, lng: 73.7997 });

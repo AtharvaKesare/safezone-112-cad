@@ -13,7 +13,7 @@ from django.contrib.auth.models import User
 from django.contrib.auth import authenticate
 from .models import (
     District, PoliceOfficer, OfficerFaceProfile, UserProfile, EmergencyContact,
-    SOSAlert, DispatchAuditLog, SafetyZone, IncidentReport,
+    SOSAlert, DispatchAuditLog, SafetyZone, IncidentReport, DevicePushToken,
 )
 from .serializers import (
     DistrictSerializer, PoliceOfficerSerializer, OfficerFaceProfileSerializer,
@@ -21,9 +21,12 @@ from .serializers import (
     SOSAlertSerializer, DispatchAuditLogSerializer,
     SafetyZoneSerializer, IncidentReportSerializer,
 )
-from .ml_engine import predict_safety_score
-from .biometric_engine import extract_face_biometrics, match_face_in_registry
+from .ml_engine import predict_safety_score, get_model_metrics
+from .biometric_engine import extract_face_biometrics, match_face_in_registry, get_biometric_engine_info
 from .auth_tokens import issue_officer_token, resolve_officer_from_request
+from .realtime import broadcast_alert_event
+from .push_notifications import send_citizen_push, is_valid_expo_token
+from .telephony import get_telephony_status, initiate_bridge_call, normalize_phone_e164
 
 SENIOR_RANK_KEYWORDS = ('DGP', 'ADGP', 'DIG', 'ADDL. CP', 'JOINT COMMISSIONER', 'DIRECTOR GENERAL')
 VALID_SOS_STATUSES = {code for code, _ in SOSAlert.STATUS_CHOICES}
@@ -302,7 +305,9 @@ def biometric_face_login(request):
         "match_score": round(match_score, 4),
         "eye_aligned": bool(liveness_meta.get('eye_aligned', False)),
         "burst_frames": liveness_meta.get('burst_frames_analyzed', 1),
-        "landmark_vectors": 4096,
+        "backend": liveness_meta.get('backend', 'opencv-v3-multi-descriptor'),
+        "match_margin": liveness_meta.get('match_margin'),
+        "landmark_vectors": 512 if liveness_meta.get('backend') == 'insightface-arcface-512d' else 6116,
         "face_hash": officer.facial_signature,
         "timestamp": datetime.datetime.now().isoformat(),
     }
@@ -457,14 +462,20 @@ def enroll_officer_face(request):
         )
 
     features_payload = {
-        "version": 2,
+        "version": int(feat.get('version', 3)),
         "eye_aligned": bool(feat['eye_aligned']),
         "sharpness": feat['sharpness'],
+        "glare_ratio": feat.get('glare_ratio', 0.0),
         "dhash": feat['dhash'],
         "hog_vector": [round(float(v), 5) for v in feat['hog_vector']],
         "zncc_vector": [round(float(v), 5) for v in feat['zncc_vector']],
     }
+    if feat.get('lbp_vector') is not None:
+        features_payload["lbp_vector"] = [round(float(v), 5) for v in feat['lbp_vector']]
+    if feat.get('arcface_embedding') is not None:
+        features_payload["arcface_embedding"] = [round(float(v), 6) for v in feat['arcface_embedding']]
 
+    sig_ver = f"BIO-{badge_id}-V{features_payload['version']}"
     if po:
         po.user.first_name = full_name.split()[0]
         po.user.last_name = ' '.join(full_name.split()[1:]) if len(full_name.split()) > 1 else ''
@@ -474,6 +485,7 @@ def enroll_officer_face(request):
         po.district = district
         po.is_state_admin = is_senior
         po.photo_url = photo_url
+        po.facial_signature = sig_ver
         po.save()
     else:
         username = badge_id.lower().replace('-', '_')
@@ -495,7 +507,7 @@ def enroll_officer_face(request):
             is_state_admin=is_senior,
             email_id=user.email,
             photo_url=photo_url,
-            facial_signature=f"BIO-{badge_id}-V2",
+            facial_signature=sig_ver,
         )
 
     face_token = f"FACE_{badge_id.replace('-', '_')}"
@@ -510,7 +522,7 @@ def enroll_officer_face(request):
             'district_code': district.code,
             'is_senior_officer': is_senior,
             'face_token': face_token,
-            'facial_signature': f"BIO-{badge_id}-V2",
+            'facial_signature': sig_ver,
             'photo_url': photo_url,
             'features_json': json.dumps(features_payload),
         },
@@ -647,6 +659,59 @@ def predict_crime_risk(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+def register_push_token(request):
+    """Register or refresh a citizen device's Expo Push Notification token."""
+    phone = str(request.data.get('phone_number', '')).strip()
+    token = str(request.data.get('expo_push_token', '')).strip()
+    platform_name = str(request.data.get('platform', 'android')).strip()[:20]
+    device_label = str(request.data.get('device_label', '')).strip()[:100]
+
+    tail = _digits_tail10(phone)
+    if len(tail) < 7:
+        return Response({"error": "Valid citizen phone_number is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if not is_valid_expo_token(token):
+        return Response({"error": "Valid Expo push token (ExponentPushToken[...]) is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    rec, created = DevicePushToken.objects.update_or_create(
+        expo_push_token=token,
+        defaults={
+            "phone_number": phone,
+            "phone_tail10": tail,
+            "platform": platform_name,
+            "device_label": device_label,
+        },
+    )
+    return Response({
+        "status": "registered",
+        "created": created,
+        "id": rec.id,
+        "platform": rec.platform,
+    }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def ml_metrics(request):
+    """Return transparent 5-fold CV evaluation metrics for the active risk classifier."""
+    return Response(get_model_metrics(), status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def biometric_engine_info(request):
+    """Return metadata describing the active biometric backend (OpenCV v3 or ArcFace 512-D)."""
+    return Response(get_biometric_engine_info(), status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def telephony_status(request):
+    """Report whether cloud VoIP bridging (Twilio/Exotel) is configured or `tel:` fallback is active."""
+    return Response(get_telephony_status(), status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
 def register_user(request):
     serializer = UserSerializer(data=request.data)
     if serializer.is_valid():
@@ -725,6 +790,7 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             action_type="EMERGENCY_INGESTION",
             remarks=f"Distress beacon ingested from ({lat:.4f}, {lng:.4f}) routed to {assigned_district.name if assigned_district else 'Unassigned'}.",
         )
+        broadcast_alert_event("sos_created", alert)
 
     def create(self, request, *args, **kwargs):
         try:
@@ -819,7 +885,10 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
         with transaction.atomic():
-            alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            try:
+                alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            except SOSAlert.DoesNotExist:
+                return Response({"error": "SOS alert not found."}, status=status.HTTP_404_NOT_FOUND)
             if not officer.is_state_admin and officer.district_id != alert.district_id:
                 return Response(
                     {"error": "Jurisdictional Violation: You cannot claim incidents outside your district."},
@@ -858,6 +927,7 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             )
 
         refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
+        broadcast_alert_event("case_claimed", refreshed)
         return Response({
             "message": f"Case #{alert.id} locked to {auth_name} ({officer.badge_id}).",
             "alert": self.get_serializer(refreshed).data,
@@ -887,7 +957,10 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
         with transaction.atomic():
-            alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            try:
+                alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            except SOSAlert.DoesNotExist:
+                return Response({"error": "SOS alert not found."}, status=status.HTTP_404_NOT_FOUND)
             allowed, err_msg, is_override = _can_modify_alert(officer, alert)
             if not allowed:
                 return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
@@ -945,6 +1018,35 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             )
 
         refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
+        broadcast_alert_event("sos_updated", refreshed)
+        if new_status == 'CONFIRMED_DISPATCH':
+            send_citizen_push(
+                refreshed.phone_number,
+                "Police Patrol Dispatched!",
+                f"{refreshed.ground_officer_name} is on the way • ETA {refreshed.dispatch_eta_minutes} min ({refreshed.ground_officer_phone}).",
+                data={"type": "CONFIRMED_DISPATCH", "alert_id": refreshed.id, "ground_officer_phone": refreshed.ground_officer_phone},
+            )
+        elif new_status == 'CALLING':
+            send_citizen_push(
+                refreshed.phone_number,
+                "Police Verification Call",
+                f"Officer {auth_name} ({officer.badge_id}) is verifying your SOS beacon.",
+                data={"type": "CALLING", "alert_id": refreshed.id},
+            )
+        elif new_status == 'RESOLVED':
+            send_citizen_push(
+                refreshed.phone_number,
+                "Emergency Case Resolved",
+                f"Alert #{refreshed.id} marked safe & closed by Officer {auth_name}.",
+                data={"type": "RESOLVED", "alert_id": refreshed.id},
+            )
+        elif new_status == 'FALSE_ALARM':
+            send_citizen_push(
+                refreshed.phone_number,
+                "Alert Cleared (False Alarm)",
+                f"Alert #{refreshed.id} was cleared by Officer {auth_name}.",
+                data={"type": "FALSE_ALARM", "alert_id": refreshed.id},
+            )
         return Response({
             "message": f"Alert #{alert.id} status updated to {alert.status}",
             "status": alert.status,
@@ -954,6 +1056,77 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
         })
 
     @action(detail=True, methods=['post'])
+    def initiate_call(self, request, pk=None):
+        """
+        Initiate a real two-way VoIP bridge call (Twilio/Exotel when env vars are set)
+        or return a clean `tel:` fallback dial URL. Enforces single-officer case lock.
+        """
+        officer = resolve_officer_from_request(request)
+        if not officer:
+            return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        with transaction.atomic():
+            try:
+                alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            except SOSAlert.DoesNotExist:
+                return Response({"error": "SOS alert not found."}, status=status.HTTP_404_NOT_FOUND)
+            allowed, err_msg, is_override = _can_modify_alert(officer, alert)
+            if not allowed:
+                return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
+
+            auth_name = _officer_full_name(officer)
+            officer_phone = str(request.data.get('officer_phone', '')).strip() or officer.phone_number
+            target_phone = str(request.data.get('target_phone', '')).strip() or alert.phone_number
+
+            try:
+                call_result = initiate_bridge_call(officer_phone, target_phone)
+            except Exception as exc:
+                citizen_e164 = normalize_phone_e164(target_phone)
+                call_result = {
+                    "mode": "tel_fallback",
+                    "provider": get_telephony_status().get("provider"),
+                    "dial_url": f"tel:{citizen_e164}" if citizen_e164 else "",
+                    "error": f"VoIP provider call failed ({exc}). Use direct dial fallback.",
+                }
+
+            if alert.status == 'PENDING':
+                alert.status = 'CALLING'
+            if not alert.assigned_officer_id:
+                alert.assigned_officer = officer
+                alert.officer_badge = officer.badge_id
+                alert.officer_name = auth_name
+                alert.officer_station = officer.station_name
+            alert.save()
+
+            override_prefix = "[SENIOR OVERRIDE] " if is_override else ""
+            if call_result.get("mode") == "voip_bridge":
+                action_type = "VOIP_CALL_INITIATED"
+                remarks = f"{override_prefix}Bridged 2-way call via {call_result.get('provider')} ({call_result.get('call_sid')}) between {officer_phone} and {target_phone}."
+            else:
+                action_type = "TELEPHONE_VERIFICATION_INITIATED"
+                remarks = f"{override_prefix}Officer [{officer.badge_id}] initiated verification call to {target_phone} (mode: tel_fallback)."
+
+            DispatchAuditLog.objects.create(
+                sos_alert=alert,
+                officer=officer,
+                officer_badge=officer.badge_id,
+                officer_name=auth_name,
+                officer_station=officer.station_name,
+                action_type=action_type,
+                remarks=remarks,
+            )
+
+        refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
+        broadcast_alert_event("call_initiated", refreshed)
+        send_citizen_push(
+            refreshed.phone_number,
+            "Police Verification Call",
+            f"Officer {auth_name} ({officer.badge_id}) is calling you now.",
+            data={"type": "CALLING", "alert_id": refreshed.id},
+        )
+        return Response({**call_result, "alert": self.get_serializer(refreshed).data}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'])
     def send_fir(self, request, pk=None):
         """Register an official FIR / CAD Incident Report and dispatch it directly to the citizen's mobile app."""
         officer = resolve_officer_from_request(request)
@@ -961,7 +1134,10 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
         with transaction.atomic():
-            alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            try:
+                alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            except SOSAlert.DoesNotExist:
+                return Response({"error": "SOS alert not found."}, status=status.HTTP_404_NOT_FOUND)
             allowed, err_msg, is_override = _can_modify_alert(officer, alert)
             if not allowed:
                 return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
@@ -1001,6 +1177,13 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             )
 
         refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
+        broadcast_alert_event("fir_sent", refreshed)
+        send_citizen_push(
+            refreshed.phone_number,
+            f"Official Police FIR {refreshed.fir_number}",
+            f"Issued by {officer.station_name}. Tap to view your official FIR copy.",
+            data={"type": "FIR_RECEIVED", "alert_id": refreshed.id, "fir_number": refreshed.fir_number},
+        )
         return Response({
             "message": f"FIR {alert.fir_number} sent directly to citizen mobile app.",
             "alert": self.get_serializer(refreshed).data,
@@ -1017,7 +1200,10 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             return Response({"error": "Officer CAD authorization token required."}, status=status.HTTP_401_UNAUTHORIZED)
 
         with transaction.atomic():
-            alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            try:
+                alert = SOSAlert.objects.select_for_update().get(pk=pk)
+            except SOSAlert.DoesNotExist:
+                return Response({"error": "SOS alert not found."}, status=status.HTTP_404_NOT_FOUND)
             allowed, err_msg, is_override = _can_modify_alert(officer, alert)
             if not allowed:
                 return Response({"error": err_msg}, status=status.HTTP_403_FORBIDDEN)
@@ -1056,6 +1242,17 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
             )
 
         refreshed = SOSAlert.objects.select_related('district').prefetch_related('audit_logs').get(pk=alert.pk)
+        broadcast_alert_event("strobe_toggled", refreshed)
+        send_citizen_push(
+            refreshed.phone_number,
+            "STROBE ALERT ACTIVATED" if target_active else "Strobe Alert Turned Off",
+            (
+                f"Handling Officer {auth_name} activated locator strobe, siren & flash."
+                if target_active
+                else f"Officer {auth_name} turned off the strobe alert."
+            ),
+            data={"type": "STROBE_ACTIVATED" if target_active else "STROBE_DEACTIVATED", "alert_id": refreshed.id},
+        )
         return Response({
             "message": "Strobe alert ACTIVATED on citizen phone." if target_active else "Strobe alert turned OFF.",
             "strobe_active": alert.strobe_active,
@@ -1090,6 +1287,7 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
                 action_type="STROBE_BEACON_ACTIVATED",
                 remarks="Citizen activated locator strobe, siren & flashlight. Only handling officer can turn it off.",
             )
+            broadcast_alert_event("strobe_toggled", alert)
 
         return Response({
             "message": "Locator strobe activated. Only the handling officer can turn it off.",
@@ -1126,6 +1324,7 @@ class SOSAlertViewSet(viewsets.ModelViewSet):
                 action_type="CITIZEN_CONFIRMED_SAFE",
                 remarks="Citizen cancelled active distress beacon via SafeZone Mobile App.",
             )
+            broadcast_alert_event("sos_updated", alert)
 
         return Response({"message": f"Alert #{alert.id} cleared by citizen.", "status": alert.status})
 

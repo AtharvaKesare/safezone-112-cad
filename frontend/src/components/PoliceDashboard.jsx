@@ -27,7 +27,7 @@ import {
 import { MapContainer, TileLayer, Marker, Popup, Circle, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { API_BASE, authHeaders } from '../config';
+import { API_BASE, WS_BASE, authHeaders } from '../config';
 import './PoliceDashboard.css';
 
 delete L.Icon.Default.prototype._getIconUrl;
@@ -133,6 +133,11 @@ export default function PoliceDashboard({ officerData, onLogout }) {
   const [activeCallModal, setActiveCallModal] = useState(false);
   const [callTimer, setCallTimer] = useState(0);
   const [callStatus, setCallStatus] = useState('DIALING');
+  const [wsConnected, setWsConnected] = useState(false);
+  const [telephonyInfo, setTelephonyInfo] = useState({ voip_configured: false, provider: null, mode: 'tel_fallback' });
+  const [officerCallbackPhone, setOfficerCallbackPhone] = useState(officer?.phone_number || '');
+  const [voipFeedback, setVoipFeedback] = useState(null);
+  const [bridgingCall, setBridgingCall] = useState(false);
   const [showFirModal, setShowFirModal] = useState(false);
   const [firRemarks, setFirRemarks] = useState('');
   const [sendingFir, setSendingFir] = useState(false);
@@ -165,11 +170,60 @@ export default function PoliceDashboard({ officerData, onLogout }) {
     fetchAlerts(true, selectedDistrict, seq);
     fetchSafetyZones(selectedDistrict, seq);
 
+    // Fallback HTTP sync (3s when WebSocket is offline, 15s safety net when WS is live)
     const interval = setInterval(() => {
       fetchAlerts(false, selectedDistrict, seq);
-    }, 3000);
+    }, wsConnected ? 15000 : 3000);
     return () => clearInterval(interval);
-  }, [selectedDistrict]);
+  }, [selectedDistrict, wsConnected]);
+
+  // Real-time WebSocket stream for instant CAD updates (with auto-reconnect + polling fallback)
+  useEffect(() => {
+    if (!token) return undefined;
+    let ws = null;
+    let reconnectTimer = null;
+    let closedByUnmount = false;
+
+    const connect = () => {
+      try {
+        ws = new WebSocket(`${WS_BASE}/ws/cad/?token=${encodeURIComponent(token)}`);
+        ws.onopen = () => {
+          setWsConnected(true);
+        };
+        ws.onmessage = () => {
+          fetchAlerts(false, selectedDistrict, activeDistrictSeqRef.current);
+        };
+        ws.onerror = () => {
+          setWsConnected(false);
+        };
+        ws.onclose = () => {
+          setWsConnected(false);
+          if (!closedByUnmount) {
+            reconnectTimer = setTimeout(connect, 4000);
+          }
+        };
+      } catch (e) {
+        setWsConnected(false);
+      }
+    };
+    connect();
+
+    return () => {
+      closedByUnmount = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        try { ws.close(); } catch (e) {}
+      }
+    };
+  }, [token, selectedDistrict]);
+
+  // Check cloud VoIP bridge status once on mount
+  useEffect(() => {
+    fetch(`${API_BASE}/telephony/status/`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => { if (data) setTelephonyInfo(data); })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (selectedAlert) {
@@ -666,7 +720,9 @@ export default function PoliceDashboard({ officerData, onLogout }) {
         <div className="alerts-queue-panel">
           <div className="queue-header">
             <h3>{selectedDistrict} DISPATCH QUEUE</h3>
-            <span className="live-indicator">● LIVE</span>
+            <span className={`live-indicator ${wsConnected ? 'ws-live' : ''}`} title={wsConnected ? 'Real-time WebSocket stream connected' : 'Live HTTP polling fallback active'}>
+              {wsConnected ? '● LIVE WS' : '● LIVE SYNC'}
+            </span>
           </div>
 
           <div className="alerts-list">
@@ -852,10 +908,19 @@ export default function PoliceDashboard({ officerData, onLogout }) {
               {selectedAlert.dispatch_eta_minutes && (
                 <div className="dispatch-unit-strip">
                   <Clock size={15} />
-                  <span>
+                  <span style={{ flex: 1 }}>
                     <strong>GROUND UNIT DISPATCHED:</strong> Officer <strong>{selectedAlert.ground_officer_name}</strong> ({selectedAlert.ground_officer_phone}) • <strong>ETA: {selectedAlert.dispatch_eta_minutes} min</strong>
                     {selectedAlert.dispatched_at ? ` • Dispatched ${formatDateTime(selectedAlert.dispatched_at)}` : ''}
                   </span>
+                  {selectedAlert.ground_officer_phone && (
+                    <a
+                      className="btn-strip-dial"
+                      href={`tel:${String(selectedAlert.ground_officer_phone).replace(/[^+\d]/g, '')}`}
+                      title="Dial ground response officer directly via system dialer / Phone Link"
+                    >
+                      <PhoneCall size={13} /> Call Unit
+                    </a>
+                  )}
                 </div>
               )}
 
@@ -880,7 +945,13 @@ export default function PoliceDashboard({ officerData, onLogout }) {
                       )}
                     </div>
                     <div className="ai-risk-right">
-                      <span className="ai-model-tag">{aiRiskPrediction?.model_used || 'RandomForest (50 Trees)'}</span>
+                      <span
+                        className="ai-model-tag"
+                        title={aiRiskPrediction?.cv_accuracy_pct ? `5-Fold CV Accuracy: ${aiRiskPrediction.cv_accuracy_pct}% • Source: ${aiRiskPrediction.dataset_source || 'baseline'}` : undefined}
+                      >
+                        {aiRiskPrediction?.model_used || 'RandomForest (100 Trees)'}
+                        {aiRiskPrediction?.cv_accuracy_pct ? ` • CV ${aiRiskPrediction.cv_accuracy_pct}%` : ''}
+                      </span>
                     </div>
                   </div>
 
@@ -1045,6 +1116,13 @@ export default function PoliceDashboard({ officerData, onLogout }) {
       {activeCallModal && selectedAlert && (
         <div className="call-modal-overlay">
           <div className="call-modal-box">
+            <button
+              className="btn-close-modal call-modal-close"
+              onClick={() => { setActiveCallModal(false); setVoipFeedback(null); }}
+              aria-label="Close Call Console"
+            >
+              <X size={18} />
+            </button>
             <div className="call-avatar">
               <PhoneCall size={38} className={callStatus === 'DIALING' ? 'ringing-phone' : ''} />
             </div>
@@ -1052,12 +1130,77 @@ export default function PoliceDashboard({ officerData, onLogout }) {
             <span className="call-target-name">{selectedAlert.user_name}</span>
             <span className="call-target-phone">{selectedAlert.phone_number}</span>
 
+            <div className="call-real-actions-row">
+              <a
+                className="btn-real-tel-dial"
+                href={`tel:${String(selectedAlert.phone_number || '').replace(/[^+\d]/g, '')}`}
+              >
+                <PhoneCall size={15} /> Call Real Phone (tel:)
+              </a>
+              <button
+                type="button"
+                className="btn-voip-bridge"
+                disabled={bridgingCall}
+                onClick={async () => {
+                  setBridgingCall(true);
+                  setVoipFeedback(null);
+                  try {
+                    const res = await fetch(`${API_BASE}/sos/${selectedAlert.id}/initiate_call/`, {
+                      method: 'POST',
+                      headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+                      body: JSON.stringify({
+                        officer_phone: officerCallbackPhone.trim(),
+                        target_phone: selectedAlert.phone_number,
+                      }),
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                      setVoipFeedback({ type: 'error', text: data.error || 'Call bridge request failed.' });
+                    } else if (data.mode === 'voip_bridge') {
+                      setVoipFeedback({ type: 'success', text: data.message || `2-way call bridged via ${data.provider}.` });
+                      if (data.alert) setSelectedAlert(data.alert);
+                    } else {
+                      setVoipFeedback({ type: 'info', text: data.error || data.message || 'Use Call Real Phone (device dialer / Phone Link).' });
+                    }
+                  } catch (e) {
+                    setVoipFeedback({ type: 'error', text: 'Network error while starting call bridge.' });
+                  } finally {
+                    setBridgingCall(false);
+                  }
+                }}
+              >
+                {bridgingCall ? 'Bridging...' : telephonyInfo.voip_configured ? `Bridge via ${telephonyInfo.provider}` : 'VoIP Bridge (Fallback)'}
+              </button>
+            </div>
+
+            <div className="voip-callback-wrap">
+              <input
+                type="text"
+                className="officer-notes-input modal-notes"
+                style={{ marginBottom: '4px' }}
+                placeholder="Your callback phone for 2-way VoIP bridge..."
+                value={officerCallbackPhone}
+                onChange={(e) => setOfficerCallbackPhone(e.target.value)}
+              />
+              <span className="telephony-mode-hint">
+                {telephonyInfo.voip_configured
+                  ? `Cloud VoIP Active (${telephonyInfo.provider.toUpperCase()})`
+                  : 'Device Dialer Active (Phone Link / Cellular) • Add Twilio or Exotel keys on Render for cloud 2-way bridge'}
+              </span>
+            </div>
+
+            {voipFeedback && (
+              <div className={`fir-feedback-banner ${voipFeedback.type === 'success' ? 'success' : 'error'}`} style={{ width: '100%', marginBottom: '8px', textAlign: 'left' }}>
+                {voipFeedback.text}
+              </div>
+            )}
+
             <div className="call-timer-box">
               {callStatus === 'DIALING' ? (
-                <span className="dialing-text">Dialing citizen telephone line...</span>
+                <span className="dialing-text">Verification session started...</span>
               ) : (
                 <span className="connected-text">
-                  Call Connected • {String(Math.floor(callTimer / 60)).padStart(2, '0')}:{String(callTimer % 60).padStart(2, '0')}
+                  Session Timer • {String(Math.floor(callTimer / 60)).padStart(2, '0')}:{String(callTimer % 60).padStart(2, '0')}
                 </span>
               )}
             </div>

@@ -1,4 +1,5 @@
 import base64
+import json
 import cv2
 import numpy as np
 from django.contrib.auth.models import User
@@ -277,3 +278,118 @@ class SafeZoneIntegrationTests(APITestCase):
         self.assertFalse(r_off.json()['strobe_active'])
         r_res = self.client.patch(f'/api/sos/{aid}/update_status/', {'status': 'RESOLVED', 'action_type': 'CASE_RESOLVED'}, format='json')
         self.assertEqual(r_res.status_code, 200)
+
+    def test_push_token_registration_and_upsert(self):
+        # Reject invalid token
+        r_bad_tok = self.client.post('/api/push/register/', {
+            'phone_number': '+91 98220 55555',
+            'expo_push_token': 'not-a-valid-token',
+        }, format='json')
+        self.assertEqual(r_bad_tok.status_code, 400)
+
+        # Reject invalid phone
+        r_bad_phone = self.client.post('/api/push/register/', {
+            'phone_number': '123',
+            'expo_push_token': 'ExponentPushToken[abc123XYZ]',
+        }, format='json')
+        self.assertEqual(r_bad_phone.status_code, 400)
+
+        # Register valid token -> 201
+        r1 = self.client.post('/api/push/register/', {
+            'phone_number': '+91 98220 55555',
+            'expo_push_token': 'ExponentPushToken[safezone_test_001]',
+            'platform': 'android',
+            'device_label': 'Test Phone',
+        }, format='json')
+        self.assertEqual(r1.status_code, 201)
+        self.assertTrue(r1.json()['created'])
+
+        # Upsert same token with updated phone -> 200
+        r2 = self.client.post('/api/push/register/', {
+            'phone_number': '+91 98220 66666',
+            'expo_push_token': 'ExponentPushToken[safezone_test_001]',
+            'platform': 'android',
+        }, format='json')
+        self.assertEqual(r2.status_code, 200)
+        self.assertFalse(r2.json()['created'])
+
+    def test_telephony_status_and_initiate_call_with_case_lock(self):
+        # Public status endpoint reports clean fallback mode when VoIP env vars unset
+        r_st = self.client.get('/api/telephony/status/')
+        self.assertEqual(r_st.status_code, 200)
+        self.assertIn('voip_configured', r_st.json())
+        self.assertIn('mode', r_st.json())
+
+        # Create alert and second officer in PUN
+        u2 = User.objects.create_user(username='kiran', password='strong_kiran_pwd', first_name='Kiran', last_name='More')
+        PoliceOfficer.objects.create(user=u2, badge_id='MH-PUN-202', rank='API', station_name='PCMC CAD', district=self.pun, is_state_admin=False)
+
+        r_sos = self.client.post('/api/sos/', {
+            'user_name': 'Priya Test', 'phone_number': '+91 97777 88888',
+            'latitude': 18.6186, 'longitude': 73.7481, 'trigger_method': 'SOS',
+        }, format='json')
+        aid = r_sos.json()['id']
+
+        # Unauthenticated call fails -> 401
+        self.assertEqual(self.client.post(f'/api/sos/{aid}/initiate_call/', {}, format='json').status_code, 401)
+
+        # Officer 1 initiates call -> CALLING + tel_fallback dial_url + locks case
+        tok1 = self._login_badge('MH-PUN-019', 'strong_pun_pwd')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {tok1}')
+        r_call = self.client.post(f'/api/sos/{aid}/initiate_call/', {'officer_phone': '+91 98200 11111'}, format='json')
+        self.assertEqual(r_call.status_code, 200)
+        self.assertEqual(r_call.json()['mode'], 'tel_fallback')
+        self.assertTrue(r_call.json()['dial_url'].startswith('tel:+919777788888'))
+        self.assertEqual(r_call.json()['alert']['status'], 'CALLING')
+        self.assertEqual(r_call.json()['alert']['officer_badge'], 'MH-PUN-019')
+
+        # Nonexistent alert -> 404
+        self.assertEqual(self.client.post('/api/sos/999999/initiate_call/', {}, format='json').status_code, 404)
+
+        # Officer 2 locked out -> 403
+        tok2 = self._login_badge('MH-PUN-202', 'strong_kiran_pwd')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {tok2}')
+        self.assertEqual(self.client.post(f'/api/sos/{aid}/initiate_call/', {}, format='json').status_code, 403)
+
+    def test_ml_metrics_and_biometric_v3_with_v2_compat(self):
+        # ML metrics endpoint reports 5-fold CV stats
+        r_ml = self.client.get('/api/ml/metrics/')
+        self.assertEqual(r_ml.status_code, 200)
+        ml = r_ml.json()
+        self.assertIn('dataset_source', ml)
+        self.assertIn('selected_model', ml)
+        self.assertGreaterEqual(ml['cv_accuracy_pct'], 85.0)
+        self.assertEqual(len(ml['confusion_matrix']), 3)
+        self.assertIn('vulnerability_index', ml['feature_importances'])
+
+        # Biometric engine info endpoint reports OpenCV v3 descriptor metadata
+        r_bio = self.client.get('/api/biometric/engine-info/')
+        self.assertEqual(r_bio.status_code, 200)
+        self.assertEqual(r_bio.json()['active_backend'], 'opencv-v3-multi-descriptor')
+        self.assertIn('descriptors', r_bio.json())
+
+        # Enroll fresh face -> stores v3 descriptor with 256-D spatial LBP
+        face_1 = _make_synthetic_face_data_uri(seed_val=1, brightness_shift=0)
+        face_1_var = _make_synthetic_face_data_uri(seed_val=1, brightness_shift=8)
+        r_enroll = self.client.post('/api/biometric/enroll/', {
+            'badge_id': 'MH-PUN-401', 'full_name': 'V3 Officer',
+            'rank': 'Police Inspector (PI)', 'district_code': 'PUN',
+            'photo_url': face_1, 'passcode': 'sec9999',
+        }, format='json')
+        self.assertEqual(r_enroll.status_code, 201)
+
+        prof = OfficerFaceProfile.objects.get(badge_id='MH-PUN-401')
+        feats = json.loads(prof.features_json)
+        self.assertEqual(feats.get('version'), 3)
+        self.assertEqual(len(feats.get('lbp_vector', [])), 256)
+
+        # Downgrade stored profile to v2 schema (no lbp_vector) -> login must STILL succeed
+        v2_feats = dict(feats)
+        v2_feats['version'] = 2
+        v2_feats.pop('lbp_vector', None)
+        prof.features_json = json.dumps(v2_feats)
+        prof.save()
+
+        r_v2_login = self.client.post('/api/auth/biometric-login/', {'frames': [face_1, face_1_var]}, format='json')
+        self.assertEqual(r_v2_login.status_code, 200)
+        self.assertEqual(r_v2_login.json()['officer']['badge_id'], 'MH-PUN-401')

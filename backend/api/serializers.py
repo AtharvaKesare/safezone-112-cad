@@ -35,7 +35,8 @@ class OfficerFaceProfileSerializer(serializers.ModelSerializer):
         exclude = ['features_json']
 
     def get_has_biometric_vector(self, obj):
-        return bool(obj.features_json and '"version": 2' in obj.features_json) or (
+        fj = obj.features_json or ''
+        return bool('"version": 2' in fj or '"version": 3' in fj or '"version":2' in fj or '"version":3' in fj) or (
             bool(obj.photo_url and obj.photo_url.startswith('data:image'))
         )
 

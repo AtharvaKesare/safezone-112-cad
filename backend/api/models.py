@@ -172,3 +172,16 @@ class IncidentReport(models.Model):
 
     def __str__(self):
         return f"{self.incident_type} at ({self.latitude}, {self.longitude})"
+
+
+class DevicePushToken(models.Model):
+    """Stores Expo Push Notification tokens keyed by normalized citizen phone digits."""
+    phone_number = models.CharField(max_length=24)
+    phone_tail10 = models.CharField(max_length=12, db_index=True)
+    expo_push_token = models.CharField(max_length=255, unique=True)
+    platform = models.CharField(max_length=20, blank=True, default='android')
+    device_label = models.CharField(max_length=100, blank=True, default='')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"PushToken ({self.phone_tail10}) [{self.platform}]"
